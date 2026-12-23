@@ -563,7 +563,7 @@ impl crate::bash::Host for PiHost {
 	}
 
 	/// The tools pi has for want of a program: `gzip`, `unzip`, `patch`, ….
-	fn fallback(&mut self, name: &BStr) -> Option<NativeRef> {
+	fn fallback(&mut self, name: &BStr) -> Option<Resolved> {
 		self.tools.stand_in(name)
 	}
 

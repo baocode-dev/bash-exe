@@ -104,24 +104,30 @@ pub struct File {
 /// token.
 #[derive(Clone)]
 struct HostCancel {
-	token: CancellationToken,
-	/// Reads of the file can block for as long as no data arrives (see
-	/// [`reads_can_block`]): such a read first waits for readiness in short
-	/// slices, checking the token.
-	#[cfg(unix)]
-	poll:  bool,
+	token:  CancellationToken,
+	/// Reads of the file can block for as long as no data arrives. On Unix
+	/// (see [`reads_can_block`]) such a read first waits for readiness in
+	/// short slices, checking the token; on Windows, where it is a pipe's,
+	/// the token ends it ([`crate::blocked_read`]).
+	#[cfg(any(unix, windows))]
+	blocks: bool,
 }
 
 impl HostCancel {
-	#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn, reason = "const only off Unix"))]
+	#[cfg_attr(
+		not(any(unix, windows)),
+		allow(clippy::missing_const_for_fn, reason = "const only elsewhere")
+	)]
 	fn for_file(token: CancellationToken, file: &std::fs::File) -> Self {
-		#[cfg(not(unix))]
+		#[cfg(not(any(unix, windows)))]
 		let _ = file;
 		Self {
 			token,
 			// A failed `fstat` leaves reads as they were: unpolled.
 			#[cfg(unix)]
-			poll: file.metadata().is_ok_and(|meta| reads_can_block(&meta)),
+			blocks: file.metadata().is_ok_and(|meta| reads_can_block(&meta)),
+			#[cfg(windows)]
+			blocks: crate::blocked_read::is_pipe(file),
 		}
 	}
 }
@@ -336,8 +342,12 @@ impl Read for HostReader<'_> {
 	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
 		self.check()?;
 		#[cfg(unix)]
-		if self.cancel.poll {
+		if self.cancel.blocks {
 			self.wait_readable()?;
+		}
+		#[cfg(windows)]
+		if self.cancel.blocks {
+			return crate::blocked_read::read_until_cancelled(self.file, buf, &self.cancel.token);
 		}
 		host(self.file).read(buf)
 	}
@@ -551,7 +561,7 @@ impl File {
 	#[cfg(unix)]
 	pub(crate) fn bind_host(mut self, token: CancellationToken, poll: bool) -> Self {
 		if matches!(self.repr, Repr::Native(_)) {
-			self.read_cancel = Some(HostCancel { token, poll });
+			self.read_cancel = Some(HostCancel { token, blocks: poll });
 		}
 		self
 	}
@@ -982,14 +992,14 @@ mod tests {
 		let null = std::fs::File::open("/dev/null").unwrap();
 		let zero = std::fs::File::open("/dev/zero").unwrap();
 		let token = CancellationToken::new();
-		assert!(!HostCancel::for_file(token.clone(), &null).poll, "bound after the open");
-		assert!(HostCancel::for_file(token.clone(), &zero).poll);
+		assert!(!HostCancel::for_file(token.clone(), &null).blocks, "bound after the open");
+		assert!(HostCancel::for_file(token.clone(), &zero).blocks);
 
 		let opened = crate::BlockingFs::native()
 			.with_cancellation(token)
 			.open("/dev/null")
 			.unwrap();
-		let poll = opened.read_cancel.as_ref().map(|cancel| cancel.poll);
+		let poll = opened.read_cancel.as_ref().map(|cancel| cancel.blocks);
 		assert_eq!(poll, Some(false), "typed by the scoped open");
 	}
 

@@ -34,7 +34,7 @@ use std::{
 use parking_lot::Mutex;
 
 #[cfg(windows)]
-use crate::blocked_read::{BlockedReads, EndOnDrop};
+use pi_vfs::blocked_read::{BlockedReads, EndOnDrop};
 use crate::{host::OutputGate, openfile::OpenFile};
 
 /// Pending bytes at which a regular-file destination is drained before the
@@ -546,7 +546,7 @@ impl Blocking {
 		let reads = BlockedReads::default();
 		let _end = EndOnDrop(reads.clone());
 		let (file, scratch, result) = tokio::task::spawn_blocking(move || {
-			let result = reads.read(&mut file, &mut scratch);
+			let result = crate::openfile::read_endable(&mut file, &mut scratch, &reads);
 			(file, scratch, result)
 		})
 		.await

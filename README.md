@@ -26,11 +26,14 @@ working around that.
   `which`, `sha256sum` and the other hash sums, `base64`, `od`, `seq`,
   `timeout`, `nohup`, `sleep`, `ps`, `pgrep`, `pkill`, `sponge`, `ts`, `sd`,
   `rsync` and more (80-odd in all).
-- **Stand-ins for what Windows lacks**: `gzip`, `bzip2`, `xz`, `zip`, `unzip`,
+- **Stand-ins for what Windows lacks**: `gzip`, `bzip2`, `xz`, `zstd`, `zip`,
+  `unzip`, `flock` (between the shells of this
+  program; the lock ends with the shell, not with a program it started),
+  `envsubst`,
   `patch` (unified diffs), `file`, `xxd`, `hexdump`, `bc`, `expr`, `getopt`,
   `split`, `csplit`, `column`, `fmt`, `join`, `shuf`, `numfmt`, `iconv`,
   `dos2unix`, `install`, `tput`, `wget` (over Windows' curl), `nc`, `killall`,
-  `pstree`, `free`, `open` and others, 55 in all. They run only when `PATH` has
+  `pstree`, `free`, `open` and others, 60 in all. They run only when `PATH` has
   no program of the name; an option they do not know is an error, never
   ignored. `which` answers `/usr/bin/NAME` for a tool that has no file.
 - **Paths**: `C:\work\app`, `C:/work/app`, `/c/work/app` and

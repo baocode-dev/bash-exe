@@ -76,6 +76,7 @@ macro_rules! for_each_extra {
 			utility [feature = "util.md5"] "md5" md5::Md5;
 			utility [feature = "util.md5sum"] "md5sum" md5sum::Md5sum;
 			utility [feature = "util.mkdir"] "mkdir" mkdir::Mkdir;
+			utility [all(feature = "util.mkfifo", windows)] "mkfifo" mkfifo::Mkfifo;
 			utility [feature = "util.mktemp"] "mktemp" mktemp::Mktemp;
 			utility [feature = "util.mv"] "mv" mv::Mv;
 			utility [feature = "util.nl"] "nl" nl::Nl;
@@ -139,10 +140,12 @@ macro_rules! for_each_extra {
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "csplit" stand_in::Csplit;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "dos2unix" stand_in::Dos2unix;
 			async_stand_in [all(feature = "util.stand-ins", any(unix, windows))] "egrep" stand_in::Egrep;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "envsubst" stand_in::Envsubst;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "expr" stand_in::Expr;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "factor" stand_in::Factor;
 			async_stand_in [all(feature = "util.stand-ins", any(unix, windows))] "fgrep" stand_in::Fgrep;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "file" stand_in::FileType;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "flock" stand_in::Flock;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "fmt" stand_in::Fmt;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "free" stand_in::Free;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "getopt" stand_in::Getopt;
@@ -175,6 +178,7 @@ macro_rules! for_each_extra {
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "unix2dos" stand_in::Unix2dos;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "unxz" stand_in::Unxz;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "unzip" stand_in::Unzip;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "unzstd" stand_in::Unzstd;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "wget" stand_in::Wget;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "who" stand_in::Who;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "xdg-open" stand_in::XdgOpen;
@@ -183,6 +187,8 @@ macro_rules! for_each_extra {
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "xzcat" stand_in::Xzcat;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "zcat" stand_in::Zcat;
 			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "zip" stand_in::Zip;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "zstd" stand_in::Zstd;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "zstdcat" stand_in::Zstdcat;
 		}
 	};
 }

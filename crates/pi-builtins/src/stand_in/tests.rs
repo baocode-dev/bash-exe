@@ -45,6 +45,38 @@ fn compressors_undo_themselves() {
 }
 
 #[test]
+fn zstd_keeps_its_input_and_takes_levels() {
+	let dir = dir();
+	let text = "line\n".repeat(5000);
+	std::fs::write(dir.path().join("f"), &text).unwrap();
+	assert_eq!(sh::<Zstd>("zstd -q19 f", "", dir.path()).0, 0);
+	assert!(dir.path().join("f").exists());
+	assert_eq!(sh::<Zstdcat>("zstdcat f.zst", "", dir.path()), (0, text.clone()));
+	assert_eq!(sh::<Zstd>("zstd f", "", dir.path()).0, 1, "never over a file there");
+	assert_eq!(sh::<Unzstd>("unzstd --rm f.zst -o g", "", dir.path()).0, 0);
+	assert_eq!(std::fs::read_to_string(dir.path().join("g")).unwrap(), text);
+	assert!(!dir.path().join("f.zst").exists());
+	assert_eq!(sh::<Zstd>("zstd -D d f", "", dir.path()).0, 1, "an unknown option");
+}
+
+#[test]
+fn envsubst_replaces_plain_names_only() {
+	let here = dir();
+	let text = "$ $1 ${A:-x} ${A $$ $NO_SUCH_NAME.";
+	assert_eq!(sh::<Envsubst>("envsubst", text, here.path()), (0, "$ $1 ${A:-x} ${A $$ .".into()));
+	assert_eq!(sh::<Envsubst>("envsubst $B", text, here.path()), (0, text.into()));
+	assert_eq!(sh::<Envsubst>("envsubst -v $A${B}", "", here.path()), (0, "A\nB\n".into()));
+}
+
+#[test]
+fn flock_says_what_is_wrong() {
+	let here = dir();
+	for (line, status) in [("flock 99", 65), ("flock", 64), ("flock x", 64), ("flock -w x 9", 64), ("flock no/l true", 66)] {
+		assert_eq!(sh::<Flock>(line, "", here.path()).0, status, "{line}");
+	}
+}
+
+#[test]
 fn a_failed_compressor_leaves_the_files_there() {
 	let dir = dir();
 	let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();

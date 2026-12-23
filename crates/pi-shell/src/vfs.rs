@@ -588,7 +588,7 @@ fn time_ns(secs: i64, nsec: Option<i64>) -> i64 {
 
 /// [`Stat`] of provider metadata for `path` (see the module docs for the
 /// fields a provider may leave out).
-fn stat_of(meta: &pi_vfs::Metadata, path: &Path) -> Stat {
+pub fn stat_of(meta: &pi_vfs::Metadata, path: &Path) -> Stat {
 	let size = meta.len();
 	let (dev, ino) = meta.dev().zip(meta.ino()).unwrap_or_else(|| {
 		let mut hasher = DefaultHasher::new();

@@ -32,9 +32,13 @@
 //! (or call [`File::close`]/[`File::close_async`]) wherever ordering or close
 //! errors matter.
 
+#[cfg(windows)]
+pub mod blocked_read;
 mod canonicalize;
 mod dir;
 mod error;
+#[cfg(windows)]
+pub mod fifo;
 mod file;
 mod fs;
 mod metadata;
@@ -43,6 +47,8 @@ mod native;
 mod options;
 mod path;
 pub mod posix;
+#[cfg(windows)]
+pub mod proc;
 mod provider;
 mod runtime;
 mod types;

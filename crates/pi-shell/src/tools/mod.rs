@@ -36,8 +36,8 @@ use parking_lot::Mutex;
 
 use crate::{
 	bash::{
-		CallId, CallOutcome, ControlHandle, Cx, IoPoll, Lineage, NativeRef, RunId, Script, Shell,
-		ShellApi, ToolCall, ToolRef,
+		CallId, CallOutcome, ControlHandle, Cx, IoPoll, Lineage, NativeRef, Resolved, RunId, Script,
+		Shell, ShellApi, ToolCall, ToolRef,
 	},
 	extras::{ExtrasGate, ReportedError},
 	git::flag_on,
@@ -118,7 +118,7 @@ impl ToolConfig {
 		match name.as_bytes() {
 			b"timeout" => Some(TIMEOUT),
 			b"nohup" if self.nohup => Some(NOHUP),
-			_ if self.extras.runs_commands(name) => Some(EXTRA),
+			_ if self.extras.runs_commands(name) && !is_stand_in(name) => Some(EXTRA),
 			_ => None,
 		}
 	}
@@ -129,10 +129,16 @@ impl ToolConfig {
 		self.extras.native(name).filter(|_| !is_stand_in(name))
 	}
 
-	/// The extra that runs as `name` when `PATH` has no such program
+	/// What runs as `name` when `PATH` has no such program
 	/// ([`pi_builtins::extras::is_stand_in`]).
-	pub fn stand_in(&self, name: &BStr) -> Option<NativeRef> {
-		self.extras.native(name).filter(|_| is_stand_in(name))
+	pub fn stand_in(&self, name: &BStr) -> Option<Resolved> {
+		if !is_stand_in(name) {
+			return None;
+		}
+		if self.extras.runs_commands(name) {
+			return Some(Resolved::Tool(EXTRA));
+		}
+		self.extras.native(name).map(Resolved::Native)
 	}
 
 	/// The filesystem extras started now run on.
@@ -571,6 +577,8 @@ mod tests {
 		assert!(plain.stand_in("sort".into()).is_none());
 		assert!(plain.native_extra("gzip".into()).is_none());
 		assert!(plain.stand_in("gzip".into()).is_some());
+		assert!(plain.lookup("flock".into()).is_none(), "a program on PATH is first");
+		assert_eq!(plain.stand_in("flock".into()), Some(Resolved::Tool(EXTRA)));
 		let no_nohup = config(&[("PI_DISABLE_NOHUP_BUILTIN", "true")]);
 		assert_eq!(no_nohup.lookup("nohup".into()), None);
 		let no_utils = config(&[("PI_DISABLE_UUTILS_BUILTINS", "1")]);

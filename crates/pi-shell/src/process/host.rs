@@ -261,9 +261,15 @@ impl crate::bash::Host for NativeHost {
 		Ok(Box::new(crate::extras::ExtraTask::start(&runtime, invocation)))
 	}
 
-	fn fallback(&mut self, name: &BStr) -> Option<NativeRef> {
+	/// Not those that run command lines, which need the session's tools.
+	fn fallback(&mut self, name: &BStr) -> Option<Resolved> {
 		let tools = &self.extras.as_ref()?.tools;
-		tools.native_extra(name).or_else(|| tools.stand_in(name))
+		let own = tools.native_extra(name).map(Resolved::Native);
+		own.or_else(|| {
+			tools
+				.stand_in(name)
+				.filter(|own| matches!(own, Resolved::Native(_)))
+		})
 	}
 
 	fn restore_task(&mut self, _cmd: &NativeRef, _state: &[u8]) -> io::Result<Box<dyn Task>> {

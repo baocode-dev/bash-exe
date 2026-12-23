@@ -412,6 +412,7 @@ fn native_path_metadata_matches_the_open_file_identity() {
 			volume_serial: 1,
 			file_index:    0,
 			nlink:         1,
+			fifo:          false,
 		});
 	assert!(missing_identity.file_id().is_none());
 	assert!(!missing_identity.same_file(&path_meta));

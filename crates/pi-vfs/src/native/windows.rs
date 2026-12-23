@@ -5,7 +5,7 @@ use std::{
 	fs, io,
 	os::windows::{
 		ffi::{OsStrExt, OsStringExt},
-		fs::{FileTypeExt, OpenOptionsExt},
+		fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
 		io::{AsRawHandle, IntoRawHandle},
 	},
 	path::{Path, PathBuf},
@@ -15,18 +15,20 @@ use std::{
 use windows_sys::Win32::{
 	Foundation::{
 		CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANT_ACCESS_FILE, ERROR_INVALID_FUNCTION,
-		ERROR_SHARING_VIOLATION, GetLastError, HANDLE, MAX_PATH, NO_ERROR,
+		ERROR_SHARING_VIOLATION, GENERIC_WRITE, GetLastError, HANDLE, MAX_PATH, NO_ERROR,
 	},
 	Storage::FileSystem::{
-		BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_FLAG_DELETE,
-		FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-		FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-		FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED,
-		FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx,
-		GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileInformationByHandle,
+		BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+		FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+		FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+		FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
+		FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
+		FileDispositionInfo, FileDispositionInfoEx, GetCompressedFileSizeW, GetDiskFreeSpaceExW,
+		GetDiskFreeSpaceW, GetFileInformationByHandle, GetFileInformationByHandleEx,
 		GetFinalPathNameByHandleW, GetVolumeInformationW, GetVolumePathNameW, INVALID_FILE_SIZE,
 		SetFileInformationByHandle, VOLUME_NAME_DOS,
 	},
+	System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_REPARSE_POINT},
 };
 
 use crate::{
@@ -42,6 +44,8 @@ pub(crate) struct HandleInfo {
 	pub(crate) volume_serial: u64,
 	pub(crate) file_index:    u64,
 	pub(crate) nlink:         u64,
+	/// Whether it is a FIFO ([`crate::fifo`]).
+	pub(crate) fifo:          bool,
 }
 
 fn wide(path: &Path) -> io::Result<Vec<u16>> {
@@ -69,7 +73,94 @@ fn handle_info(file: &fs::File) -> io::Result<HandleInfo> {
 		volume_serial: u64::from(info.dwVolumeSerialNumber),
 		file_index:    (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
 		nlink:         u64::from(info.nNumberOfLinks),
+		fifo:          info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+			&& reparse_tag(file) == FIFO_TAG,
 	})
+}
+
+/// The tag of a FIFO's file, WSL's (`IO_REPARSE_TAG_LX_FIFO`).
+const FIFO_TAG: u32 = 0x8000_0024;
+
+/// The tag of the reparse point `file` has open; 0 for anything else.
+fn reparse_tag(file: &fs::File) -> u32 {
+	let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+	// SAFETY: `file` owns a valid handle; `info` is what this class writes, of
+	// the size passed.
+	let ok = unsafe {
+		GetFileInformationByHandleEx(
+			file.as_raw_handle(),
+			FileAttributeTagInfo,
+			(&raw mut info).cast(),
+			size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+		)
+	};
+	if ok == 0 { 0 } else { info.ReparseTag }
+}
+
+/// The FIFO `path` names, through links, opened for its attributes.
+fn open_fifo(path: &Path) -> Option<(fs::File, HandleInfo)> {
+	/// Links followed before a chain counts as a loop.
+	const MAX_LINKS: usize = 40;
+	let mut path = path.to_path_buf();
+	for _ in 0..MAX_LINKS {
+		let file = open_for_info(&path, false, 0).ok()?;
+		let info = handle_info(&file).ok()?;
+		if info.fifo {
+			return Some((file, info));
+		}
+		path = path.parent()?.join(fs::read_link(&path).ok()?);
+	}
+	None
+}
+
+/// The volume and file index of the FIFO `path` names, through links.
+pub(crate) fn find_fifo(path: &Path) -> Option<(u64, u64)> {
+	open_fifo(path).map(|(_, info)| (info.volume_serial, info.file_index))
+}
+
+/// Creates a FIFO's file (see [`crate::fifo`]).
+fn make_fifo(path: &Path) -> io::Result<()> {
+	let file = fs::OpenOptions::new()
+		.write(true)
+		.access_mode(GENERIC_WRITE | DELETE)
+		.create_new(true)
+		.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+		.open(path)?;
+	// The header of a REPARSE_DATA_BUFFER: the tag, and no data.
+	let header = [FIFO_TAG, 0];
+	let mut returned = 0;
+	// SAFETY: `file` owns a valid handle; the input is `header`, there is no
+	// output.
+	cvt(unsafe {
+		DeviceIoControl(
+			file.as_raw_handle(),
+			FSCTL_SET_REPARSE_POINT,
+			header.as_ptr().cast(),
+			size_of_val(&header) as u32,
+			std::ptr::null_mut(),
+			0,
+			&raw mut returned,
+			std::ptr::null_mut(),
+		)
+	})
+	.inspect_err(|_| {
+		// A file system without reparse points (FAT).
+		let _ = delete(&file);
+	})
+}
+
+/// Metadata of a directory entry: what the listing says, but for a reparse
+/// point that is no link, whose tag it leaves out.
+pub(crate) fn entry_metadata(entry: &fs::DirEntry) -> io::Result<Metadata> {
+	let meta = entry.metadata()?;
+	if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 && meta.is_file() {
+		return path_metadata(&entry.path(), false);
+	}
+	Ok(Metadata::from(meta))
+}
+
+pub(crate) fn entry_type(entry: &fs::DirEntry) -> io::Result<FileType> {
+	entry_metadata(entry).map(|meta| meta.file_type())
 }
 
 /// Opens `path` (file or directory) for attribute queries only.
@@ -219,6 +310,20 @@ pub(crate) fn chown(
 /// (honouring ACLs and the read-only attribute), executability is
 /// [`crate::posix::is_program`].
 pub(crate) fn access(path: &Path, read: bool, write: bool, execute: bool) -> io::Result<()> {
+	if crate::proc::is_one(path) {
+		let is_dir = super::metadata(path)?.is_dir();
+		let is_program = crate::proc::read_link(path).is_some_and(|target| target.is_ok());
+		return if write || execute && !is_dir && !is_program {
+			Err(permission_denied())
+		} else {
+			Ok(())
+		};
+	}
+	// A FIFO's file does not open, and its pipe has no permissions.
+	let probe = |options: &mut fs::OpenOptions| match options.open(path) {
+		Err(error) if !crate::fifo::may_be_fifo(&error) => Err(error),
+		_ => Ok(()),
+	};
 	let meta = fs::metadata(path)?;
 	if meta.is_dir() {
 		if write && meta.permissions().readonly() {
@@ -227,10 +332,10 @@ pub(crate) fn access(path: &Path, read: bool, write: bool, execute: bool) -> io:
 		return Ok(());
 	}
 	if read {
-		fs::OpenOptions::new().read(true).open(path)?;
+		probe(fs::OpenOptions::new().read(true))?;
 	}
 	if write {
-		fs::OpenOptions::new().write(true).open(path)?;
+		probe(fs::OpenOptions::new().write(true))?;
 	}
 	if execute && !crate::posix::is_program(path) {
 		return Err(permission_denied());
@@ -334,6 +439,11 @@ fn path_metadata(path: &Path, follow: bool) -> io::Result<Metadata> {
 		{
 			return Err(error);
 		},
+		Err(error) if follow && crate::fifo::may_be_fifo(&error) => {
+			if let Some((file, info)) = open_fifo(path) {
+				return Ok(Metadata::native_with_handle(file.metadata()?, info));
+			}
+		},
 		Err(_) => {},
 	}
 	if follow {
@@ -376,7 +486,10 @@ pub(crate) fn remove_xattr(_path: &Path, _name: &OsStr, _follow: bool) -> io::Re
 	Err(unsupported("removexattr"))
 }
 
-pub(crate) fn make_node(_path: &Path, _kind: NodeKind, _mode: u32) -> io::Result<()> {
+pub(crate) fn make_node(path: &Path, kind: NodeKind, _mode: u32) -> io::Result<()> {
+	if kind == NodeKind::Fifo {
+		return make_fifo(path);
+	}
 	Err(unsupported("mknod"))
 }
 

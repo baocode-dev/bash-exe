@@ -2128,9 +2128,9 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 							.into()
 					} else if exec.exec_as.is_none()
 						&& !has_not_found_hook(cx, vp)
-						&& let Some(native) = cx.host.fallback(BStr::new(&name))
+						&& let Some(own) = cx.host.fallback(BStr::new(&name))
 					{
-						Target::Native(native)
+						own.into()
 					} else {
 						Target::NotFound
 					};

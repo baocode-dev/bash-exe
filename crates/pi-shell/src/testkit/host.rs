@@ -622,12 +622,12 @@ impl crate::bash::Host for FakeHost {
 		IntrinsicId::lookup(name, mode).map_or(Resolved::NotFound, Resolved::Intrinsic)
 	}
 
-	fn fallback(&mut self, name: &BStr) -> Option<NativeRef> {
+	fn fallback(&mut self, name: &BStr) -> Option<Resolved> {
 		self
 			.natives
 			.iter()
 			.position(|n| self.fallback && n.name.as_bstr() == name)
-			.map(|i| NativeRef(i as u64))
+			.map(|i| Resolved::Native(NativeRef(i as u64)))
 	}
 
 	fn defers_to_path(&mut self, name: &BStr, argv: &[BString]) -> bool {

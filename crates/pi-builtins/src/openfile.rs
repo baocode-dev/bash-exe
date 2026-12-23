@@ -5,6 +5,8 @@
 // without them legitimately leaves those unused.
 #![allow(dead_code, reason = "consumed by the feature-gated utility modules")]
 
+#[cfg(windows)]
+use pi_vfs::blocked_read::{BlockedReads, is_pipe};
 use std::{
 	io::{self, IsTerminal as _, Read, Write},
 	path::Path,
@@ -371,14 +373,18 @@ fn is_pipe(file: &std::fs::File) -> bool {
 	})
 }
 
+/// Reads `file`; when it is a native pipe, [`BlockedReads::end`] of `reads`
+/// ends the read.
 #[cfg(windows)]
-pub(crate) fn is_pipe(file: &std::fs::File) -> bool {
-	use std::os::windows::io::AsRawHandle as _;
-
-	use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
-
-	// SAFETY: the handle is owned by `file`, which outlives the call.
-	unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_PIPE }
+pub(crate) fn read_endable(
+	file: &mut OpenFile,
+	buf: &mut [u8],
+	reads: &BlockedReads,
+) -> std::io::Result<usize> {
+	match file {
+		OpenFile::File(native) if is_pipe(native) => reads.read(native, buf),
+		_ => std::io::Read::read(file, buf),
+	}
 }
 
 #[cfg(not(any(unix, windows)))]

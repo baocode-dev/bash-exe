@@ -548,7 +548,6 @@ impl<'a> StyleManager<'a> {
 		}
 	}
 
-	#[cfg(unix)]
 	fn indicator_for_special_file(&self, file_type: FileType) -> Option<Indicator> {
 		if file_type.is_fifo() && self.has_indicator_style(Indicator::FIFO) {
 			return Some(Indicator::FIFO);
@@ -562,11 +561,6 @@ impl<'a> StyleManager<'a> {
 		if file_type.is_char_device() && self.has_indicator_style(Indicator::CharacterDevice) {
 			return Some(Indicator::CharacterDevice);
 		}
-		None
-	}
-
-	#[cfg(not(unix))]
-	fn indicator_for_special_file(&self, _file_type: FileType) -> Option<Indicator> {
 		None
 	}
 
@@ -768,7 +762,6 @@ fn dir_indicator<'m>(
 	Indicator::Directory
 }
 
-#[cfg(unix)]
 fn special_indicator(file_type: FileType) -> Indicator {
 	if file_type.is_fifo() {
 		Indicator::FIFO
@@ -782,11 +775,6 @@ fn special_indicator(file_type: FileType) -> Indicator {
 		// Files of unknown type are treated as errors.
 		Indicator::MissingFile
 	}
-}
-
-#[cfg(not(unix))]
-fn special_indicator(_file_type: FileType) -> Indicator {
-	Indicator::MissingFile
 }
 
 #[derive(Debug)]
@@ -3770,22 +3758,13 @@ fn classify_file(path: &PathData) -> Option<char> {
 		Some('/')
 	} else if file_type.is_symlink() {
 		Some('@')
+	} else if file_type.is_socket() {
+		Some('=')
+	} else if file_type.is_fifo() {
+		Some('|')
+	// Safe unwrapping if the file was removed between listing and display
+	// See https://github.com/uutils/coreutils/issues/5371
 	} else {
-		#[cfg(unix)]
-		{
-			if file_type.is_socket() {
-				Some('=')
-			} else if file_type.is_fifo() {
-				Some('|')
-				// Safe unwrapping if the file was removed between listing and
-				// display See https://github.com/uutils/coreutils/issues/5371
-			} else if path.is_executable_file() {
-				Some('*')
-			} else {
-				None
-			}
-		}
-		#[cfg(not(unix))]
 		path.is_executable_file().then_some('*')
 	}
 }

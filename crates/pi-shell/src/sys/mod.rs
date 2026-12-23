@@ -27,6 +27,8 @@
 pub mod cmdline;
 #[cfg(windows)]
 pub mod console;
+#[cfg(windows)]
+mod fifo;
 mod fs;
 mod fs_ops;
 #[cfg(any(windows, test))]
@@ -54,6 +56,7 @@ pub mod signal;
 #[cfg(unix)]
 pub mod socket;
 mod spawn;
+mod tcp;
 pub mod tty;
 pub mod uname;
 pub mod user;

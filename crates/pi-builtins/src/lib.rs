@@ -10,8 +10,6 @@ mod atomic_write;
 /// Output block sizes for `du` and `df`.
 #[cfg(any(feature = "util.du", feature = "util.df"))]
 mod block_size;
-#[cfg(windows)]
-mod blocked_read;
 mod duration;
 pub mod extras;
 #[cfg(any(feature = "util.cp", feature = "util.ln", feature = "util.mv"))]
@@ -162,6 +160,8 @@ mod ls;
 mod lsof;
 #[cfg(feature = "util.mkdir")]
 mod mkdir;
+#[cfg(all(feature = "util.mkfifo", windows))]
+mod mkfifo;
 #[cfg(feature = "util.mktemp")]
 mod mktemp;
 #[cfg(feature = "util.mv")]

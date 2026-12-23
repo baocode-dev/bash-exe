@@ -23,10 +23,10 @@ pub(crate) use self::unix::{
 };
 #[cfg(windows)]
 pub(crate) use self::windows::{
-	HandleInfo, access, allocated_size, chown, close, file_id, file_id_of, file_is_locked,
-	file_metadata, file_set_permissions, file_set_times, fstat_fs, get_xattr, link_count,
-	list_xattr, make_node, remove_file, remove_xattr, set_dir_mode, set_permissions, set_times,
-	set_xattr, stat_fs, symlink,
+	HandleInfo, access, allocated_size, chown, close, entry_metadata, entry_type, file_id,
+	file_id_of, file_is_locked, file_metadata, file_set_permissions, file_set_times, find_fifo,
+	fstat_fs, get_xattr, link_count, list_xattr, make_node, remove_file, remove_xattr, set_dir_mode,
+	set_permissions, set_times, set_xattr, stat_fs, symlink,
 };
 use crate::{
 	canonicalize::{Resolver, canonicalize},
@@ -40,6 +40,10 @@ use crate::{
 };
 
 pub(crate) fn open(path: &Path, options: &OpenOptions) -> io::Result<File> {
+	#[cfg(windows)]
+	if let Some(opened) = crate::proc::open(path, options.is_writable()) {
+		return opened.map(File::from);
+	}
 	options.to_std().open(path).map(File::from)
 }
 
@@ -48,12 +52,12 @@ pub(crate) fn open(path: &Path, options: &OpenOptions) -> io::Result<File> {
 // work the way the unix dev/ino pair does.
 #[cfg(windows)]
 pub(crate) fn metadata(path: &Path) -> io::Result<Metadata> {
-	windows::named_metadata(path, true)
+	crate::proc::metadata(path, true).unwrap_or_else(|| windows::named_metadata(path, true))
 }
 
 #[cfg(windows)]
 pub(crate) fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
-	windows::named_metadata(path, false)
+	crate::proc::metadata(path, false).unwrap_or_else(|| windows::named_metadata(path, false))
 }
 
 #[cfg(not(windows))]
@@ -66,7 +70,30 @@ pub(crate) fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
 	fs::symlink_metadata(path).map(Metadata::from)
 }
 
+#[cfg(not(windows))]
+pub(crate) fn entry_metadata(entry: &fs::DirEntry) -> io::Result<Metadata> {
+	entry.metadata().map(Metadata::from)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn entry_type(entry: &fs::DirEntry) -> io::Result<crate::FileType> {
+	entry.file_type().map(crate::FileType::from)
+}
+
+/// The target of the link at `path`, a host's spelling.
+pub(crate) fn read_link(path: &Path) -> io::Result<PathBuf> {
+	#[cfg(windows)]
+	if let Some(target) = crate::proc::read_link(path) {
+		return target;
+	}
+	fs::read_link(path)
+}
+
 pub(crate) fn read_dir(path: &Path) -> io::Result<ReadDir> {
+	#[cfg(windows)]
+	if let Some(entries) = crate::proc::read_dir(path) {
+		return entries;
+	}
 	fs::read_dir(path).map(ReadDir::native)
 }
 
@@ -83,8 +110,8 @@ struct NativeResolver;
 
 fn symlink_target(path: &Path) -> io::Result<Option<PathBuf>> {
 	let path = &*names::file(path);
-	if fs::symlink_metadata(path)?.file_type().is_symlink() {
-		fs::read_link(path).map(|target| Some(names::from_host(target)))
+	if symlink_metadata(path)?.is_symlink() {
+		read_link(path).map(|target| Some(names::from_host(target)))
 	} else {
 		Ok(None)
 	}

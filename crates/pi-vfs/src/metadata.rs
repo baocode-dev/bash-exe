@@ -222,6 +222,10 @@ impl Metadata {
 
 	pub fn file_type(&self) -> FileType {
 		match &self.repr {
+			#[cfg(windows)]
+			Repr::Native(native) if native.handle.is_some_and(|handle| handle.fifo) => {
+				FileType::from_kind(crate::FileKind::Fifo)
+			},
 			Repr::Native(native) => native.meta.file_type().into(),
 			Repr::Virtual(meta) => meta.file_type,
 		}
@@ -286,7 +290,7 @@ impl Metadata {
 			Repr::Native(native) => std::os::unix::fs::MetadataExt::mode(&native.meta),
 			#[cfg(not(unix))]
 			Repr::Native(native) => {
-				let kind = FileType::from(native.meta.file_type());
+				let kind = self.file_type();
 				let readonly = native.meta.permissions().readonly();
 				kind.mode_bits()
 					| crate::posix::permission_bits(kind.is_dir(), kind.is_symlink(), readonly, false)

@@ -252,8 +252,44 @@ fn native_open_scoped(scope: &Scope, path: &Path, options: &OpenOptions) -> io::
 		ScopedOpen::Fifo { token, end } => Ok(FifoOpening::start(scope, path, options, end, &token)?
 			.wait(&token)?
 			.bind_host(token, true)),
-		ScopedOpen::Plain => Ok(native_open(scope, path, options)?.bind(scope)),
+		ScopedOpen::Plain => Ok(native_open(scope, path, options)
+			.or_else(|error| open_fifo(scope.cancel.as_ref(), path, options, error))?
+			.bind(scope)),
 	}
+}
+
+/// After `error`, of opening `path`: the FIFO it names, waiting for the other
+/// end; `error` again when it names none.
+#[cfg(windows)]
+fn open_fifo(
+	cancel: Option<&CancellationToken>,
+	path: &Path,
+	options: &OpenOptions,
+	error: io::Error,
+) -> io::Result<File> {
+	if !crate::fifo::may_be_fifo(&error) {
+		return Err(error);
+	}
+	let (read, write) = (options.is_read(), options.is_writable());
+	if read && write {
+		return Err(crate::unsupported("opening a FIFO to both read and write"));
+	}
+	let cancel = cancel.cloned().unwrap_or_default();
+	let ends = crate::fifo::open(&names::file(path), read, write, false, &cancel)?;
+	ends
+		.and_then(|ends| ends.read.or(ends.write))
+		.map(File::from)
+		.ok_or(error)
+}
+
+#[cfg(not(windows))]
+fn open_fifo(
+	_cancel: Option<&CancellationToken>,
+	_path: &Path,
+	_options: &OpenOptions,
+	error: io::Error,
+) -> io::Result<File> {
+	Err(error)
 }
 
 /// [`native_open_scoped`] for async callers: a FIFO's wait for its other end
@@ -278,7 +314,19 @@ async fn native_open_scoped_async(
 			.wait_async(&token)
 			.await?
 			.bind_host(token, true)),
-		ScopedOpen::Plain => Ok(native_open(scope, path, options)?.bind(scope)),
+		ScopedOpen::Plain => {
+			let file = match native_open(scope, path, options) {
+				#[cfg(windows)]
+				Err(error) if crate::fifo::may_be_fifo(&error) => {
+					let (cancel, path, options) =
+						(scope.cancel.clone(), path.to_path_buf(), options.clone());
+					crate::runtime::offload(move || open_fifo(cancel.as_ref(), &path, &options, error))
+						.await?
+				},
+				opened => opened?,
+			};
+			Ok(file.bind(scope))
+		},
 	}
 }
 
@@ -1082,7 +1130,7 @@ impl Fs {
 	pub async fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => std::fs::read_link(names::file(path))
+			Route::Native => native::read_link(&names::file(path))
 				.map(names::from_host)
 				.map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.read_link(path)).await,
@@ -1727,7 +1775,7 @@ impl BlockingFs {
 	pub fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => std::fs::read_link(names::file(path))
+			Route::Native => native::read_link(&names::file(path))
 				.map(names::from_host)
 				.map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.read_link(path)),

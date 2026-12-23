@@ -234,6 +234,7 @@ default = ["utils"]
 "util.md5" = ["util.cksum"]
 "util.md5sum" = ["util.cksum"]
 "util.mkdir" = []
+"util.mkfifo" = []
 "util.mktemp" = []
 "util.combine" = []
 "util.errno" = []
@@ -335,6 +336,7 @@ utils = [
   "util.md5",
   "util.md5sum",
   "util.mkdir",
+  "util.mkfifo",
   "util.mktemp",
   "util.combine",
   "util.errno",

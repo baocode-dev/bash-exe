@@ -57,7 +57,7 @@ use pi_vfs::{BlockingFs, Metadata, absolute_path};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
-use crate::blocked_read::BlockedReads;
+use pi_vfs::blocked_read::BlockedReads;
 #[cfg(any(unix, windows))]
 use crate::openfile::DescriptorPath;
 use crate::{
@@ -505,7 +505,6 @@ const UNAVAILABLE_DESCRIPTOR: &str = "/dev/fd/-1";
 pub(crate) struct ShellPaths {
 	cwd:         PathBuf,
 	filesystem:  BlockingFs,
-	#[cfg(unix)]
 	descriptors: Arc<[(i32, OpenFile)]>,
 }
 
@@ -513,7 +512,6 @@ impl std::fmt::Debug for ShellPaths {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		let mut debug = f.debug_struct("ShellPaths");
 		debug.field("cwd", &self.cwd);
-		#[cfg(unix)]
 		debug.field("fds", &self.descriptors.iter().map(|(fd, _)| *fd).collect::<Vec<_>>());
 		debug.finish()
 	}
@@ -538,14 +536,13 @@ impl ShellPaths {
 			Some(token) => filesystem.with_cancellation(token),
 			None => filesystem,
 		};
-		#[cfg(unix)]
 		let descriptors: Arc<[(i32, OpenFile)]> = descriptors.into_iter().collect();
 		// Windows has no `/dev/fd`: every descriptor is mounted at its virtual
 		// path, a native handle as a duplicate of it, for `diff <(a) <(b)`,
 		// `cat /dev/stdin` and `tee /dev/stderr` to open.
 		#[cfg(windows)]
-		let filesystem = descriptors.into_iter().fold(filesystem, |filesystem, (fd, file)| {
-			let mounted = match &file {
+		let filesystem = descriptors.iter().fold(filesystem, |filesystem, (fd, file)| {
+			let mounted = match file {
 				OpenFile::File(file) if is_disk_file(file) => {
 					file.try_clone().ok().map(pi_vfs::File::from)
 				},
@@ -556,7 +553,7 @@ impl ShellPaths {
 				OpenFile::Stream(_) => None,
 			};
 			match mounted {
-				Some(mounted) => filesystem.mount_file(virtual_descriptor_path(fd), mounted),
+				Some(mounted) => filesystem.mount_file(virtual_descriptor_path(*fd), mounted),
 				None => filesystem,
 			}
 		});
@@ -566,8 +563,6 @@ impl ShellPaths {
 			.fold(filesystem, |filesystem, (path, random)| {
 				filesystem.mount_file(path, pi_vfs::File::from_handle(Device { random }))
 			});
-		#[cfg(not(any(unix, windows)))]
-		drop(descriptors);
 		#[cfg(unix)]
 		let filesystem = descriptors.iter().fold(filesystem, |filesystem, (fd, file)| {
 			match file.as_vfs().and_then(|file| file.try_clone().ok()) {
@@ -578,7 +573,6 @@ impl ShellPaths {
 		Self {
 			cwd,
 			filesystem,
-			#[cfg(unix)]
 			descriptors,
 		}
 	}
@@ -684,7 +678,8 @@ impl ShellPaths {
 		}
 	}
 
-	#[cfg(unix)]
+	/// The shell's open file at descriptor `fd`.
+	#[cfg(any(unix, windows))]
 	fn file(&self, fd: i32) -> Option<&OpenFile> {
 		self.descriptors
 			.iter()
@@ -930,6 +925,16 @@ impl Host {
 	/// a `&Host` borrow.
 	pub fn paths(&self) -> &ShellPaths {
 		&self.paths
+	}
+
+	/// The shell's descriptor `fd`, when it is open on a file of the system.
+	#[cfg(any(unix, windows))]
+	#[allow(dead_code, reason = "flock's, which may be left out")]
+	pub fn descriptor(&self, fd: i32) -> Option<Arc<std::fs::File>> {
+		match self.paths.file(fd)? {
+			OpenFile::File(file) => Some(Arc::clone(file)),
+			_ => None,
+		}
 	}
 
 	/// Filesystem for every utility path access, usable on its blocking worker.
@@ -2015,7 +2020,7 @@ impl Read for Stdin {
 		match (&self.file, &self.cancel.token) {
 			(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
 			#[cfg(windows)]
-			_ => self.cancel.reads.read(&mut self.file, buf),
+			_ => crate::openfile::read_endable(&mut self.file, buf, &self.cancel.reads),
 			#[cfg(not(windows))]
 			_ => self.file.read(buf),
 		}

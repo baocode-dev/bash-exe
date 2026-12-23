@@ -375,7 +375,10 @@ mod tests {
 	fn pieces_from_claude_code_lose_the_backslashes_added_for_git_bash() {
 		let args = |command, piece| parse(&["-c", command, "bash", " x ", piece]).unwrap().args;
 		let join = r#"for __CLAUDE_CC_COMMAND_TEXT_PIECE in "$@"; do :; done"#;
-		assert_eq!(args(join, r#" a\b c\\\d e\\\\\f "g\\" h "#), [" x ", r#" a\b c\\d e\\\f "g\\" h "#]);
+		assert_eq!(args(join, r#" a\b c\\\d e\\\\\f "g\\" h "#), [
+			" x ",
+			r#" a\b c\\d e\\\f "g\\" h "#
+		]);
 		// Written by the usual rule, or by another program.
 		assert_eq!(args(join, r" c\\d e\\\f "), [" x ", r" c\\d e\\\f "]);
 		assert_eq!(args(":", r" c\\\d "), [" x ", r" c\\\d "]);

@@ -455,10 +455,10 @@ struct FeedState {
 
 /// Wakers of the holders of a feed: waking it wakes them all once.
 #[derive(Default)]
-struct Wakers(Mutex<Vec<Waker>>);
+pub struct Wakers(Mutex<Vec<Waker>>);
 
 impl Wakers {
-	fn add(&self, waker: &Waker) {
+	pub fn add(&self, waker: &Waker) {
 		let mut wakers = self.0.lock();
 		if !wakers.iter().any(|w| w.will_wake(waker)) {
 			wakers.push(waker.clone());

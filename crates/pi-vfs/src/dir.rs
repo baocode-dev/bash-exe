@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
 	error::unsupported,
 	metadata::Metadata,
+	native,
 	provider::FileSystem,
 	runtime::{Scope, block_on},
 	types::FileType,
@@ -156,7 +157,7 @@ impl DirEntry {
 	/// The entry's type without following symlinks.
 	pub fn file_type(&self) -> io::Result<FileType> {
 		match &self.repr {
-			EntryRepr::Native(entry) => entry.file_type().map(Into::into),
+			EntryRepr::Native(entry) => native::entry_type(entry),
 			EntryRepr::Virtual(virt) => match virt.file_type {
 				Some(file_type) => Ok(file_type),
 				None => self.metadata().map(|metadata| metadata.file_type()),
@@ -167,7 +168,7 @@ impl DirEntry {
 	/// The entry's metadata without following symlinks.
 	pub fn metadata(&self) -> io::Result<Metadata> {
 		match &self.repr {
-			EntryRepr::Native(entry) => entry.metadata().map(Into::into),
+			EntryRepr::Native(entry) => native::entry_metadata(entry),
 			EntryRepr::Virtual(virt) => {
 				if let Some(metadata) = &virt.metadata {
 					return Ok(metadata.clone());
@@ -187,7 +188,7 @@ impl DirEntry {
 	/// Async [`DirEntry::file_type`].
 	pub async fn file_type_async(&self) -> io::Result<FileType> {
 		match &self.repr {
-			EntryRepr::Native(entry) => entry.file_type().map(Into::into),
+			EntryRepr::Native(entry) => native::entry_type(entry),
 			EntryRepr::Virtual(virt) => match virt.file_type {
 				Some(file_type) => Ok(file_type),
 				None => self
@@ -201,7 +202,7 @@ impl DirEntry {
 	/// Async [`DirEntry::metadata`].
 	pub async fn metadata_async(&self) -> io::Result<Metadata> {
 		match &self.repr {
-			EntryRepr::Native(entry) => entry.metadata().map(Into::into),
+			EntryRepr::Native(entry) => native::entry_metadata(entry),
 			EntryRepr::Virtual(virt) => {
 				if let Some(metadata) = &virt.metadata {
 					return Ok(metadata.clone());
@@ -220,7 +221,7 @@ impl DirEntry {
 	/// `d_type`, a provider entry's listed type); never blocks.
 	pub fn known_file_type(&self) -> Option<FileType> {
 		match &self.repr {
-			EntryRepr::Native(entry) => entry.file_type().ok().map(Into::into),
+			EntryRepr::Native(entry) => native::entry_type(entry).ok(),
 			EntryRepr::Virtual(virt) => virt.file_type,
 		}
 	}
