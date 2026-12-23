@@ -4,6 +4,9 @@
 //! default, unified (`-u`/`-U`) and context (`-c`/`-C`) formats, whitespace and
 //! case ignore flags, `-x` exclusion globs, and `-r`-gated directory recursion.
 
+use jiff::{Timestamp, tz::TimeZone};
+
+use crate::time_zone::shell_time_zone;
 use std::{
 	borrow::Cow,
 	collections::BTreeSet,
@@ -16,6 +19,8 @@ use std::{
 
 use clap::{ArgAction, Parser};
 use pi_diff::{Run, diff_line_tokens};
+
+use uucore::display::Quotable;
 
 use crate::host::{Host, Utility, forward_slash_display, strip_errno};
 
@@ -50,6 +55,18 @@ pub(crate) struct Diff {
 	)]
 	context: Option<usize>,
 
+	/// Output an ed script.
+	#[arg(short = 'e', long = "ed", action = ArgAction::SetTrue)]
+	ed: bool,
+
+	/// Output a normal diff (the default).
+	#[arg(long = "normal", action = ArgAction::SetTrue)]
+	_normal: bool,
+
+	/// Treat all files as text.
+	#[arg(short = 'a', long = "text", action = ArgAction::SetTrue)]
+	text: bool,
+
 	/// Report only when files differ.
 	#[arg(short = 'q', long = "brief", action = ArgAction::SetTrue)]
 	brief: bool,
@@ -57,6 +74,22 @@ pub(crate) struct Diff {
 	/// Report when two files are identical.
 	#[arg(short = 's', long = "report-identical-files", action = ArgAction::SetTrue)]
 	report_identical: bool,
+
+	/// Output in two columns.
+	#[arg(short = 'y', long = "side-by-side", action = ArgAction::SetTrue)]
+	side_by_side: bool,
+
+	/// Output at most NUM print columns with -y (default 130).
+	#[arg(short = 'W', long = "width", value_name = "NUM", default_value_t = 130)]
+	width: usize,
+
+	/// Output only the left column of common lines with -y.
+	#[arg(long = "left-column", action = ArgAction::SetTrue)]
+	left_column: bool,
+
+	/// Do not output common lines with -y.
+	#[arg(long = "suppress-common-lines", action = ArgAction::SetTrue)]
+	suppress_common_lines: bool,
 
 	/// Recursively compare any subdirectories found.
 	#[arg(short = 'r', long = "recursive", action = ArgAction::SetTrue)]
@@ -115,12 +148,89 @@ pub(crate) struct Diff {
 #[derive(Clone, Copy)]
 enum Format {
 	Normal,
+	Ed,
 	Unified(usize),
 	Context(usize),
+	SideBySide(Columns),
+}
+
+/// Where `-y` puts its two columns, and which of the common lines.
+#[derive(Clone, Copy)]
+struct Columns {
+	/// Widest a line is in either.
+	half:            usize,
+	/// Where the second starts.
+	second:          usize,
+	left_only:       bool,
+	suppress_common: bool,
+}
+
+/// The tab stops `-y` aligns by.
+const TAB: usize = 8;
+
+impl Columns {
+	/// GNU's division of `width`: the second column at a tab stop, three
+	/// columns at least between them.
+	fn new(width: usize, left_only: bool, suppress_common: bool) -> Self {
+		let second = (width + TAB + 3) / (2 * TAB) * TAB;
+		let half = second.saturating_sub(3).min(width.saturating_sub(second));
+		Self { half, second: if half > 0 { second } else { width }, left_only, suppress_common }
+	}
+
+	/// One line of output: `left`, `mark` between the columns, `right`.
+	fn write(&self, out: &mut impl Write, left: Option<&str>, mark: char, right: Option<&str>) -> Result<(), String> {
+		let mut line = String::new();
+		let mut at = left.map_or(0, |left| self.half_line(&mut line, left));
+		if mark != ' ' {
+			at = tab_to(&mut line, at, (self.half + self.second - 1) / 2) + 1;
+			line.push(mark);
+		}
+		if let Some(right) = right.filter(|right| !right.is_empty()) {
+			tab_to(&mut line, at, self.second);
+			self.half_line(&mut line, right);
+		}
+		wline(out, format_args!("{line}"))
+	}
+
+	/// Appends what fits of `text`; the column it ends at.
+	fn half_line(&self, line: &mut String, text: &str) -> usize {
+		let (mut read, mut written) = (0, 0);
+		for ch in text.strip_suffix('\r').unwrap_or(text).chars() {
+			if ch == '\t' {
+				let stop = read + TAB - read % TAB;
+				if read == written && stop < self.half {
+					line.push(ch);
+					written = stop;
+				}
+				read = stop;
+				continue;
+			}
+			read += if ch.is_control() { 0 } else { xutf::width_char(ch) };
+			if read <= self.half {
+				line.push(ch);
+				written = read;
+			}
+		}
+		written
+	}
+}
+
+/// Appends the tabs and spaces from column `from` to `to`.
+fn tab_to(line: &mut String, mut from: usize, to: usize) -> usize {
+	while from + TAB - from % TAB <= to {
+		line.push('\t');
+		from += TAB - from % TAB;
+	}
+	line.extend(std::iter::repeat_n(' ', to.saturating_sub(from)));
+	to.max(from)
 }
 
 #[derive(Clone, Copy)]
 struct Options<'a> {
+	/// `-a`: no file is binary.
+	text: bool,
+	/// The zone of the times in headers.
+	zone: &'a TimeZone,
 	format:              Format,
 	brief:               bool,
 	report_identical:    bool,
@@ -189,7 +299,9 @@ impl Utility for Diff {
 				})
 			})
 			.collect();
-		let format = if let Some(num) = self.unified {
+		let format = if self.side_by_side {
+			Format::SideBySide(Columns::new(self.width, self.left_column, self.suppress_common_lines))
+		} else if let Some(num) = self.unified {
 			Format::Unified(num)
 		} else if self.unified_flag {
 			Format::Unified(3)
@@ -197,11 +309,16 @@ impl Utility for Diff {
 			Format::Context(num)
 		} else if self.context_flag {
 			Format::Context(3)
+		} else if self.ed {
+			Format::Ed
 		} else {
 			Format::Normal
 		};
+		let zone = shell_time_zone(host);
 		let opts = Options {
 			format,
+			text: self.text,
+			zone: &zone,
 			brief: self.brief,
 			report_identical: self.report_identical,
 			recursive: self.recursive,
@@ -283,7 +400,7 @@ fn diff_main(files: &[OsString], opts: Options<'_>, host: &mut Host) -> Result<i
 /// dir-vs-file comparison form.
 fn descend(dir: &Path, other: &Path) -> Result<PathBuf, String> {
 	let base = pi_vfs::file_name(other)
-		.ok_or_else(|| format!("cannot compare {} to a directory", other.display()))?;
+		.ok_or_else(|| format!("cannot compare {} to a directory", shown(other)))?;
 	Ok(pi_vfs::child_path(dir, &base))
 }
 
@@ -298,7 +415,7 @@ fn classify(name: &Path, new_file: bool, host: &Host) -> Result<Operand, String>
 		Ok(meta) if meta.is_dir() => Ok(Operand::Dir(resolved)),
 		Ok(_) => Ok(Operand::File(resolved)),
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound && new_file => Ok(Operand::Absent),
-		Err(err) => Err(format!("{}: {}", name.display(), strip_errno(&err))),
+		Err(err) => Err(format!("{}: {}", shown(name), strip_errno(&err))),
 	}
 }
 
@@ -322,7 +439,7 @@ fn read_operand(
 			let fs = host.fs();
 			let bytes = fs
 				.read(resolved)
-				.map_err(|err| format!("{}: {}", name.display(), strip_errno(&err)))?;
+				.map_err(|err| format!("{}: {}", shown(name), strip_errno(&err)))?;
 			let mtime = fs.metadata(resolved).ok().and_then(|meta| meta.modified().ok());
 			Ok((bytes, mtime))
 		},
@@ -390,11 +507,12 @@ fn collapse_spaces(line: &str) -> String {
 
 /// Comparison keys for a whole file. A final line missing its newline gets a
 /// NUL sentinel so `"a\n"` and `"a"` still compare unequal after
-/// normalization (real diff reports them with the no-newline marker).
+/// normalization (real diff reports them with the no-newline marker), but
+/// under `-b` and `-w`, to which the newline is white space like any other.
 fn normalize_lines<'a>(file: &FileLines<'a>, opts: Options<'_>) -> Vec<Cow<'a, str>> {
 	let mut norm: Vec<Cow<'a, str>> =
 		file.lines.iter().map(|&line| normalize_line(line, opts)).collect();
-	if file.missing_newline {
+	if file.missing_newline && !opts.ignore_all_space && !opts.ignore_space_change {
 		if let Some(last) = norm.last_mut() {
 			last.to_mut().push('\0');
 		}
@@ -488,13 +606,16 @@ fn diff_pair(
 ) -> Result<bool, String> {
 	let label_a = display_label(opts.labels.first(), name_a);
 	let label_b = display_label(opts.labels.get(1), name_b);
-	if bytes_a == bytes_b {
+	// Side by side the lines are printed even when all are the same.
+	let prints_common = !opts.brief
+		&& matches!(opts.format, Format::SideBySide(columns) if !columns.suppress_common);
+	if bytes_a == bytes_b && !(prints_common && !is_binary(bytes_a)) {
 		if opts.report_identical {
 			wline(out, format_args!("Files {label_a} and {label_b} are identical"))?;
 		}
 		return Ok(false);
 	}
-	if is_binary(bytes_a) || is_binary(bytes_b) {
+	if !opts.text && (is_binary(bytes_a) || is_binary(bytes_b)) {
 		if opts.brief {
 			wline(out, format_args!("Files {label_a} and {label_b} differ"))?;
 		} else {
@@ -513,7 +634,11 @@ fn diff_pair(
 		ops.iter().map(|op| is_suppressed(op, &norm_a, &norm_b, opts)).collect();
 	// Bytes differed, but every change is ignorable (-w/-b/-i/-B/CR): the
 	// files count as identical, exit 0.
-	if !ops.iter().zip(&suppressed).any(|(op, &sup)| op.kind != LineChange::Equal && !sup) {
+	let differ = ops.iter().zip(&suppressed).any(|(op, &sup)| op.kind != LineChange::Equal && !sup);
+	if !differ && prints_common && let Format::SideBySide(columns) = opts.format {
+		write_side_by_side(out, &ops, &suppressed, &old, &new, columns)?;
+	}
+	if !differ {
 		if opts.report_identical {
 			wline(out, format_args!("Files {label_a} and {label_b} are identical"))?;
 		}
@@ -528,40 +653,67 @@ fn diff_pair(
 	}
 	match opts.format {
 		Format::Normal => write_normal(out, &ops, &suppressed, &old, &new)?,
+		Format::Ed => write_ed(out, &ops, &suppressed, &new)?,
+		Format::SideBySide(columns) => write_side_by_side(out, &ops, &suppressed, &old, &new, columns)?,
 		Format::Unified(context) => {
-			wline(out, format_args!("--- {}", header(opts.labels.first(), name_a, mtime_a)))?;
-			wline(out, format_args!("+++ {}", header(opts.labels.get(1), name_b, mtime_b)))?;
+			wline(out, format_args!("--- {}", header(&opts, opts.labels.first(), name_a, mtime_a)))?;
+			wline(out, format_args!("+++ {}", header(&opts, opts.labels.get(1), name_b, mtime_b)))?;
 			write_unified(out, &ops, &suppressed, &old, &new, context)?;
 		},
 		Format::Context(context) => {
-			wline(out, format_args!("*** {}", header(opts.labels.first(), name_a, mtime_a)))?;
-			wline(out, format_args!("--- {}", header(opts.labels.get(1), name_b, mtime_b)))?;
+			wline(out, format_args!("*** {}", header(&opts, opts.labels.first(), name_a, mtime_a)))?;
+			wline(out, format_args!("--- {}", header(&opts, opts.labels.get(1), name_b, mtime_b)))?;
 			write_context_format(out, &ops, &suppressed, &old, &new, context)?;
 		},
 	}
 	Ok(true)
 }
 
+/// `name` in a message: in quotes where a shell would need them.
+fn shown(name: &Path) -> String {
+	if name.as_os_str() == "-" { "-".into() } else { name.maybe_quote().to_string() }
+}
+
+/// `name` in a line `patch` reads: as a C string when it has a blank, a quote
+/// or a control character.
+fn c_quoted(name: &Path) -> String {
+	let name = name.to_string_lossy();
+	if !name.contains(|c: char| c == ' ' || c == '"' || c.is_ascii_control()) {
+		return name.into_owned();
+	}
+	let mut quoted = String::from("\"");
+	for c in name.chars() {
+		match c {
+			'\n' => quoted.push_str("\\n"),
+			'\r' => quoted.push_str("\\r"),
+			'\t' => quoted.push_str("\\t"),
+			'"' | '\\' => quoted.extend(['\\', c]),
+			c if c.is_ascii_control() => quoted.push_str(&format!("\\{:03o}", c as u32)),
+			c => quoted.push(c),
+		}
+	}
+	quoted.push('"');
+	quoted
+}
+
 fn display_label(label: Option<&OsString>, name: &Path) -> String {
-	label.map_or_else(|| name.display().to_string(), |label| label.to_string_lossy().into_owned())
+	label.map_or_else(|| shown(name), |label| label.to_string_lossy().into_owned())
 }
 
 /// Unified/context header field: the label verbatim when given, otherwise
 /// `NAME<TAB>TIMESTAMP` with the GNU timestamp format.
-fn header(label: Option<&OsString>, name: &Path, mtime: Option<SystemTime>) -> String {
+fn header(opts: &Options, label: Option<&OsString>, name: &Path, mtime: Option<SystemTime>) -> String {
 	match label {
 		Some(label) => label.to_string_lossy().into_owned(),
-		None => format!("{}\t{}", name.display(), timestamp(mtime)),
+		None => format!("{}\t{}", c_quoted(name), timestamp(mtime, opts.zone)),
 	}
 }
 
 /// GNU header timestamp: `%Y-%m-%d %H:%M:%S.%N %z` in local time. Stdin has
 /// no mtime and uses the current time, like GNU.
-fn timestamp(mtime: Option<SystemTime>) -> String {
-	let time = mtime.unwrap_or_else(SystemTime::now);
-	chrono::DateTime::<chrono::Local>::from(time)
-		.format("%Y-%m-%d %H:%M:%S%.9f %z")
-		.to_string()
+fn timestamp(mtime: Option<SystemTime>, zone: &TimeZone) -> String {
+	let time = Timestamp::try_from(mtime.unwrap_or_else(SystemTime::now)).unwrap_or_default();
+	time.to_zoned(zone.clone()).strftime("%Y-%m-%d %H:%M:%S%.9f %z").to_string()
 }
 
 /// Writes `range` lines of `file` prefixed with `marker`, emitting the GNU
@@ -588,6 +740,42 @@ fn normal_range(range: &Range<usize>) -> String {
 	} else {
 		format!("{},{}", range.start + 1, range.end)
 	}
+}
+
+/// `diff -y`: `|` between lines that differ (`\` or `/` where only the left or
+/// only the right one lacks its newline), `<` and `>` beside those only one file
+/// has.
+fn write_side_by_side(
+	out: &mut impl Write,
+	ops: &[LineEdit],
+	suppressed: &[bool],
+	old: &FileLines<'_>,
+	new: &FileLines<'_>,
+	columns: Columns,
+) -> Result<(), String> {
+	for (op, &sup) in ops.iter().zip(suppressed) {
+		let same = op.kind == LineChange::Equal || sup;
+		if same && columns.suppress_common {
+			continue;
+		}
+		let (left, right) = (&old.lines[op.old.clone()], &new.lines[op.new.clone()]);
+		for at in 0..left.len().max(right.len()) {
+			let (left, right) = (left.get(at).copied(), right.get(at).copied());
+			let cut = |file: &FileLines<'_>, line| file.missing_newline && line + 1 == file.lines.len();
+			let differ = match (cut(old, op.old.start + at), cut(new, op.new.start + at)) {
+				(true, false) => '\\',
+				(false, true) => '/',
+				_ => '|',
+			};
+			match (left, right) {
+				(Some(_), Some(_)) if same && columns.left_only => columns.write(out, left, '(', None)?,
+				(Some(_), Some(_)) => columns.write(out, left, if same { ' ' } else { differ }, right)?,
+				(Some(_), None) => columns.write(out, left, if same { '(' } else { '<' }, None)?,
+				_ => columns.write(out, None, if same { ')' } else { '>' }, right)?,
+			}
+		}
+	}
+	Ok(())
 }
 
 /// Default diff output: `3c3` / `<` / `---` / `>` change commands.
@@ -624,6 +812,46 @@ fn write_normal(
 				write_marked(out, "> ", new_range, new)?;
 			},
 			LineChange::Equal => unreachable!(),
+		}
+	}
+	Ok(())
+}
+
+/// `diff -e`: commands that make `ed` turn the old file into the new one, last
+/// change first, so that the line numbers of the others stay right.
+fn write_ed(
+	out: &mut impl Write,
+	ops: &[LineEdit],
+	suppressed: &[bool],
+	new: &FileLines<'_>,
+) -> Result<(), String> {
+	for (op, &sup) in ops.iter().zip(suppressed).rev() {
+		if sup || op.kind == LineChange::Equal {
+			continue;
+		}
+		match op.kind {
+			LineChange::Insert => wline(out, format_args!("{}a", op.old.start))?,
+			LineChange::Replace => wline(out, format_args!("{}c", normal_range(&op.old)))?,
+			_ => {
+				wline(out, format_args!("{}d", normal_range(&op.old)))?;
+				continue;
+			},
+		}
+		let mut inserting = true;
+		for line in &new.lines[op.new.clone()] {
+			if !inserting {
+				wline(out, format_args!("a"))?;
+			}
+			// A lone dot would end the text: two go in, and one is removed.
+			inserting = *line != ".";
+			if inserting {
+				wline(out, format_args!("{line}"))?;
+			} else {
+				wline(out, format_args!("..\n.\ns/.//"))?;
+			}
+		}
+		if inserting {
+			wline(out, format_args!("."))?;
 		}
 	}
 	Ok(())
@@ -775,7 +1003,7 @@ fn write_context_format(
 /// directory mode.
 fn pair_prefix(name_a: &Path, name_b: &Path, opts: Options<'_>) -> String {
 	let flag = if opts.recursive { " -r" } else { "" };
-	format!("diff{flag} {} {}", name_a.display(), name_b.display())
+	format!("diff{flag} {} {}", c_quoted(name_a), c_quoted(name_b))
 }
 
 /// True when a directory entry's base name matches an `-x` glob.
@@ -804,9 +1032,9 @@ fn diff_dirs(
 		let entries = host
 			.fs()
 			.read_dir(dir_res)
-			.map_err(|err| format!("{}: {}", dir_name.display(), strip_errno(&err)))?;
+			.map_err(|err| format!("{}: {}", shown(dir_name), strip_errno(&err)))?;
 		for entry in entries {
-			let entry = entry.map_err(|err| format!("{}: {}", dir_name.display(), strip_errno(&err)))?;
+			let entry = entry.map_err(|err| format!("{}: {}", shown(dir_name), strip_errno(&err)))?;
 			let name = entry.file_name();
 			if !is_excluded(&name, opts.excludes) {
 				names.insert(name);
@@ -843,8 +1071,8 @@ fn diff_dirs(
 						out,
 						format_args!(
 							"Common subdirectories: {} and {}",
-							child_name_a.display(),
-							child_name_b.display()
+							shown(&child_name_a),
+							shown(&child_name_b)
 						),
 					)?;
 				}
@@ -859,8 +1087,8 @@ fn diff_dirs(
 					out,
 					format_args!(
 						"File {} is a directory while file {} is a regular file",
-						dir.display(),
-						file.display()
+						shown(dir),
+						shown(file)
 					),
 				)?;
 				differed = true;
@@ -869,11 +1097,11 @@ fn diff_dirs(
 				let bytes_a = host
 					.fs()
 					.read(&child_res_a)
-					.map_err(|err| format!("{}: {}", child_name_a.display(), strip_errno(&err)))?;
+					.map_err(|err| format!("{}: {}", shown(&child_name_a), strip_errno(&err)))?;
 				let bytes_b = host
 					.fs()
 					.read(&child_res_b)
-					.map_err(|err| format!("{}: {}", child_name_b.display(), strip_errno(&err)))?;
+					.map_err(|err| format!("{}: {}", shown(&child_name_b), strip_errno(&err)))?;
 				let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
 				differed |= diff_pair(
 					&child_name_a,
@@ -898,7 +1126,7 @@ fn diff_dirs(
 					let bytes = host
 						.fs()
 						.read(present_res)
-						.map_err(|err| format!("{}: {}", present_name.display(), strip_errno(&err)))?;
+						.map_err(|err| format!("{}: {}", shown(present_name), strip_errno(&err)))?;
 					let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
 					let present_mtime = meta.modified().ok();
 					let epoch = Some(SystemTime::UNIX_EPOCH);
@@ -924,8 +1152,8 @@ fn diff_dirs(
 						out,
 						format_args!(
 							"Only in {}: {}",
-							present_dir.display(),
-							Path::new(&name).display()
+							shown(present_dir),
+							shown(Path::new(&name))
 						),
 					)?;
 					differed = true;
@@ -1133,6 +1361,17 @@ mod tests {
 		write_pair(dir.path(), "onetwo\n", "one two\n");
 		let (code, _, _) = run_in(dir.path(), "", &["-b", "a.txt", "b.txt"]);
 		assert_eq!(code, 1);
+	}
+
+	#[test]
+	fn ignoring_space_ignores_a_missing_last_newline() {
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), "a\nb\t", "a\nb\n");
+		for option in ["-b", "-w"] {
+			let same = (0, String::new(), String::new());
+			assert_eq!(run_in(dir.path(), "", &[option, "a.txt", "b.txt"]), same, "{option}");
+		}
+		assert_eq!(run_in(dir.path(), "", &["a.txt", "b.txt"]).0, 1);
 	}
 
 	// Defends: -i case-insensitive comparison.
@@ -1388,5 +1627,34 @@ mod tests {
 		assert!(capture.out().contains("Usage:"));
 		assert!(capture.out().contains("Compare files line by line"));
 		assert_eq!(capture.err(), "");
+	}
+
+	#[test]
+	fn names_with_blanks_are_quoted() {
+		let dir = tempfile::tempdir().unwrap();
+		for (name, text) in [("a d/f", "1\n"), ("b d/f", "2\n"), ("a d/o n", "")] {
+			let file = dir.path().join(name);
+			fs::create_dir_all(file.parent().unwrap()).unwrap();
+			fs::write(file, text).unwrap();
+		}
+		assert_eq!(
+			run_in(dir.path(), "", &["-r", "a d", "b d"]).1,
+			"diff -r \"a d/f\" \"b d/f\"\n1c1\n< 1\n---\n> 2\nOnly in 'a d': 'o n'\n"
+		);
+		assert!(run_in(dir.path(), "", &["-u", "a d/f", "b d/f"]).1.starts_with("--- \"a d/f\"\t"));
+	}
+
+	#[test]
+	fn side_by_side_marks_a_missing_newline() {
+		for (a, b, last) in [
+			("a\nb", "a\nb\n", "b     \\\tb\n"),
+			("a\nb\n", "a\nc", "b     /\tc\n"),
+			("a\nb", "a\nc", "b     |\tc\n"),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			write_pair(dir.path(), a, b);
+			let out = run_in(dir.path(), "", &["-y", "-W", "20", "a.txt", "b.txt"]).1;
+			assert_eq!(out.trim_end(), format!("a\ta\n{last}").trim_end(), "{a:?} {b:?}");
+		}
 	}
 }

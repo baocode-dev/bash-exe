@@ -3514,11 +3514,7 @@ use crate::{
 
 type SortResult<T> = Result<T, SortError>;
 
-fn strip_errno(error: &std::io::Error) -> String {
-	error
-		.raw_os_error()
-		.map_or_else(|| error.to_string(), |code| std::io::Error::from_raw_os_error(code).to_string())
-}
+use crate::host::strip_errno;
 
 macro_rules! show_error {
 	($stderr:expr, $($args:tt)+) => {{
@@ -3622,6 +3618,11 @@ mod options {
 	pub const FILES: &str = "files";
 }
 
+/// GNU's words for a read that failed, or an open.
+fn read_failure(error: &std::io::Error) -> &'static str {
+	if error.kind() == std::io::ErrorKind::IsADirectory { "read failed" } else { "cannot read" }
+}
+
 const DECIMAL_PT: u8 = b'.';
 
 const NEGATIVE: &u8 = &b'-';
@@ -3651,7 +3652,7 @@ pub enum SortError {
 	#[error("open failed: {}: {}", .path.maybe_quote(), strip_errno(.error))]
 	OpenFailed { path: PathBuf, error: std::io::Error },
 
-	#[error("cannot read: {}: {}", .path.maybe_quote(), strip_errno(.error))]
+	#[error("{}: {}: {}", read_failure(.error), .path.maybe_quote(), strip_errno(.error))]
 	ReadFailed { path: PathBuf, error: std::io::Error },
 
 	#[error("failed to open temporary file: {}", strip_errno(.error))]
@@ -5681,7 +5682,18 @@ impl Utility for Sort {
 	fn run(self, host: &mut Host) -> i32 {
 		match uu_sort(host, &self.matches, &self.legacy_warnings) {
 			Ok(()) => host.exit_code(),
-			Err(err) => {
+			Err(mut err) => {
+				// Named as given, not as resolved.
+				if let SortError::OpenFailed { path, .. } | SortError::ReadFailed { path, .. } = &mut err {
+					let given = [options::FILES, options::OUTPUT]
+						.into_iter()
+						.filter_map(|id| self.matches.get_many::<OsString>(id))
+						.flatten()
+						.find(|given| *given != STDIN_FILE && host.resolve(given) == *path);
+					if let Some(given) = given {
+						*path = given.into();
+					}
+				}
 				let code = err.code();
 				let rendered = err.to_string();
 				if !rendered.is_empty() {

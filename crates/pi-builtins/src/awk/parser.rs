@@ -128,6 +128,8 @@ impl<'a> Parser<'a> {
 	fn program(&mut self) -> PResult<Program> {
 		let mut prog = Program {
 			begin:     Vec::new(),
+			begin_file: Vec::new(),
+			end_file:  Vec::new(),
 			actions:   Vec::new(),
 			end:       Vec::new(),
 			functions: Vec::new(),
@@ -153,6 +155,14 @@ impl<'a> Parser<'a> {
 				Tok::End => {
 					self.next()?;
 					prog.end.push(self.stmts_brace()?);
+				},
+				Tok::BeginFile | Tok::EndFile => {
+					let begin = self.tok == Tok::BeginFile;
+					self.next()?;
+					self.in_action = true;
+					let body = self.stmts_brace()?;
+					self.in_action = false;
+					if begin { prog.begin_file.push(body) } else { prog.end_file.push(body) }
 				},
 				Tok::Function => prog.functions.push(self.function()?),
 				_ => {
@@ -355,6 +365,7 @@ impl<'a> Parser<'a> {
 				self.expect(Tok::RParen)?;
 				Stmt::DoWhile { body, cond }
 			},
+			Tok::Switch => self.switch()?,
 			Tok::Break | Tok::Continue => {
 				let tok = self.tok;
 				if self.loop_depth == 0 {
@@ -404,6 +415,75 @@ impl<'a> Parser<'a> {
 			self.next()?;
 		}
 		Ok(stmt)
+	}
+
+	/// Whether the token is the word `word`, special only where it is asked for.
+	fn at_word(&self, word: &[u8]) -> bool {
+		self.tok == Tok::Name && self.val == word
+	}
+
+	fn switch(&mut self) -> PResult<Stmt> {
+		self.next()?;
+		self.expect(Tok::LParen)?;
+		let value = self.expr()?;
+		self.expect(Tok::RParen)?;
+		self.optional_newlines()?;
+		self.expect(Tok::LBrace)?;
+		self.optional_newlines()?;
+		let mut cases = Vec::new();
+		self.loop_depth += 1;
+		while self.tok != Tok::RBrace {
+			let label = if self.at_word(b"case") {
+				self.next()?;
+				Some(self.regex_str(Self::expr)?)
+			} else if self.at_word(b"default") {
+				self.next()?;
+				None
+			} else {
+				return Err(self.error(format!("expected case or default instead of {}", self.tok)));
+			};
+			self.expect(Tok::Colon)?;
+			let mut body = Vec::new();
+			while !self.matches(&[Tok::RBrace, Tok::Eof]) && !self.at_word(b"case") && !self.at_word(b"default") {
+				if self.matches(&[Tok::Semicolon, Tok::Newline]) {
+					self.next()?;
+				} else {
+					body.push(self.stmt()?);
+				}
+			}
+			cases.push((label, body));
+		}
+		self.loop_depth -= 1;
+		self.expect(Tok::RBrace)?;
+		Ok(Stmt::Switch { value, cases })
+	}
+
+	/// The parenthesized arguments of `func`, `min` to `max` of them.
+	fn arguments(&mut self, func: Func, min: usize, max: usize) -> PResult<Vec<Expr>> {
+		self.expect(Tok::LParen)?;
+		let mut args = Vec::new();
+		while self.tok != Tok::RParen {
+			if !args.is_empty() {
+				self.comma_newlines()?;
+			}
+			args.push(self.regex_str(Self::expr)?);
+		}
+		if args.len() < min || args.len() > max {
+			return Err(self.error(format!("wrong number of arguments for {}", func.name())));
+		}
+		self.next()?;
+		Ok(args)
+	}
+
+	/// `, array` when a comma follows.
+	fn optional_array(&mut self, arrays: &mut Vec<ArrayRef>) -> PResult<bool> {
+		if self.tok != Tok::Comma {
+			return Ok(false);
+		}
+		self.comma_newlines()?;
+		let (name, pos) = self.expect_name()?;
+		arrays.push(ArrayRef::new(name, pos));
+		Ok(true)
 	}
 
 	fn function(&mut self) -> PResult<Function> {
@@ -836,15 +916,60 @@ impl<'a> Parser<'a> {
 					self.comma_newlines()?;
 					sep = Some(Box::new(self.regex_str(Self::expr)?));
 				}
+				let mut arrays = vec![ArrayRef::new(Rc::clone(&name), pos)];
+				let with_seps = sep.is_some() && self.optional_array(&mut arrays)?;
 				self.expect(Tok::RParen)?;
+				if with_seps {
+					let args = std::iter::once(s).chain(sep.map(|sep| *sep)).collect();
+					return Ok(Expr::ArrayCall(func, args, arrays));
+				}
 				Ok(Expr::Split(Box::new(s), ArrayRef::new(name, pos), sep))
+			},
+			Func::Patsplit => {
+				self.expect(Tok::LParen)?;
+				let mut args = vec![self.expr()?];
+				let mut arrays = Vec::new();
+				if !self.optional_array(&mut arrays)? {
+					return Err(self.error("wrong number of arguments for patsplit"));
+				}
+				if self.tok == Tok::Comma {
+					self.comma_newlines()?;
+					args.push(self.regex_str(Self::expr)?);
+					self.optional_array(&mut arrays)?;
+				}
+				self.expect(Tok::RParen)?;
+				Ok(Expr::ArrayCall(func, args, arrays))
+			},
+			Func::Asort | Func::Asorti => {
+				self.expect(Tok::LParen)?;
+				let (name, pos) = self.expect_name()?;
+				let mut arrays = vec![ArrayRef::new(name, pos)];
+				let mut args = Vec::new();
+				if self.optional_array(&mut arrays)? && self.tok == Tok::Comma {
+					self.comma_newlines()?;
+					args.push(self.expr()?);
+				}
+				self.expect(Tok::RParen)?;
+				Ok(Expr::ArrayCall(func, args, arrays))
+			},
+			Func::Gensub => Ok(Expr::Call(func, self.arguments(func, 3, 4)?)),
+			Func::And | Func::Or | Func::Xor => Ok(Expr::Call(func, self.arguments(func, 2, usize::MAX)?)),
+			Func::Lshift | Func::Rshift => Ok(Expr::Call(func, self.arguments(func, 2, 2)?)),
+			Func::Mktime => Ok(Expr::Call(func, self.arguments(func, 1, 2)?)),
+			Func::Compl | Func::Isarray | Func::Strtonum | Func::Typeof => {
+				Ok(Expr::Call(func, self.arguments(func, 1, 1)?))
 			},
 			Func::Match => {
 				self.expect(Tok::LParen)?;
 				let s = self.expr()?;
 				self.comma_newlines()?;
 				let regex = self.regex_str(Self::expr)?;
+				let mut arrays = Vec::new();
+				let with_groups = self.optional_array(&mut arrays)?;
 				self.expect(Tok::RParen)?;
+				if with_groups {
+					return Ok(Expr::ArrayCall(func, vec![s, regex], arrays));
+				}
 				Ok(Expr::Call(func, vec![s, regex]))
 			},
 			Func::Rand | Func::Systime => {

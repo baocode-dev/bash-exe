@@ -18,6 +18,8 @@ const DOS: &str = "dos";
 const LONG: &str = "long-name";
 const SHORT: &str = "short-name";
 const NAME: &str = "name";
+const WINDIR: &str = "windir";
+const SYSDIR: &str = "sysdir";
 
 /// Parsed `cygpath` invocation.
 pub(crate) struct Cygpath {
@@ -51,10 +53,14 @@ impl Utility for Cygpath {
 		};
 		let list = m.get_flag(PATH);
 		let absolute = m.get_flag(ABSOLUTE);
-		let names: Vec<String> = m
+		let mut names: Vec<String> = m
 			.get_many::<String>(NAME)
 			.map(|n| n.cloned().collect())
 			.unwrap_or_default();
+		if m.get_flag(WINDIR) || m.get_flag(SYSDIR) {
+			let windows = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".to_owned());
+			names = vec![if m.get_flag(SYSDIR) { format!(r"{windows}\System32") } else { windows }];
+		}
 		if names.is_empty() {
 			return host.usage_error("no path given", 1);
 		}
@@ -220,6 +226,8 @@ fn app() -> Command {
 		.arg(flag(ABSOLUTE, 'a', "output absolute path"))
 		.arg(flag(LONG, 'l', "accepted; names are left as they are"))
 		.arg(flag(SHORT, 's', "accepted; names are left as they are"))
+		.arg(flag(WINDIR, 'W', "output the Windows folder"))
+		.arg(flag(SYSDIR, 'S', "output the system folder (System32)"))
 		.arg(Arg::new(NAME).action(ArgAction::Append))
 }
 

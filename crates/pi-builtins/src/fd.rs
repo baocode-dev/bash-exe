@@ -823,7 +823,7 @@ async fn matches_entry(config: &SearchConfig, path: &Path, file_type: FileType) 
 	}
 	let metadata = config.fs.symlink_metadata(path).await.ok();
 	let metadata = metadata.as_ref();
-	if filter.executable && !is_executable(metadata) {
+	if filter.executable && !metadata.is_some_and(|meta| meta.is_file() && meta.mode_at(path) & 0o111 != 0) {
 		return false;
 	}
 	if filter.empty && !is_empty_entry(&config.fs, path, metadata, filter).await {
@@ -851,16 +851,6 @@ async fn contains_ignore_marker(fs: &pi_vfs::Fs, path: &Path, markers: &[OsStrin
 		}
 	}
 	false
-}
-
-#[cfg(unix)]
-fn is_executable(metadata: Option<&Metadata>) -> bool {
-	metadata.is_some_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable(metadata: Option<&Metadata>) -> bool {
-	metadata.is_some_and(|meta| meta.is_file())
 }
 
 async fn is_empty_entry(

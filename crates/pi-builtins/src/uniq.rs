@@ -808,7 +808,7 @@ fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 			host.fs().open(path).map_err(|error| {
 				io_error(
 					&format!(
-						"Could not open {}",
+						"{}",
 						in_file_name.expect("path operand exists").maybe_quote()
 					),
 					error,
@@ -822,7 +822,7 @@ fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 			host.fs().create(path).map_err(|error| {
 				io_error(
 					&format!(
-						"Could not open {}",
+						"{}",
 						out_file_name.expect("path operand exists").maybe_quote()
 					),
 					error,
@@ -1066,7 +1066,7 @@ mod tests {
 		let (code, capture) =
 			run_util::<Uniq>(&["missing"], "", dir.path().to_str().unwrap());
 		assert_eq!(code, 1);
-		assert!(capture.err().contains("Could not open"), "{}", capture.err());
+		assert!(capture.err().contains("No such file or directory"), "{}", capture.err());
 	}
 
 	#[test]

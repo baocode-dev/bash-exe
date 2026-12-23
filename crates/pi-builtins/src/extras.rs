@@ -60,6 +60,8 @@ macro_rules! for_each_extra {
 			utility [all(feature = "util.errno", unix)] "errno" errno::Errno;
 			async_utility [feature = "util.fd"] "fd" fd::FdCli;
 			async_utility [feature = "util.find"] "find" find::Find;
+			utility [feature = "util.expand"] "expand" expand::Expand;
+			utility [feature = "util.expand"] "unexpand" expand::Unexpand;
 			utility [feature = "util.fold"] "fold" fold::Fold;
 			async_utility [feature = "util.grep"] "grep" grep::Grep;
 			async_utility [feature = "util.rg"] "rg" rg::Rg;

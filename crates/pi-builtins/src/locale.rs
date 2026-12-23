@@ -7,7 +7,7 @@
 //! change the C locale of the whole host process.
 //!
 //! Used by `sort` and `comm` (collation), `sort` (numerics), `uniq`, `date`,
-//! `du`, `df`, `env`, and `fold`.
+//! `du`, `df`, `env`, `ls`, and `fold`.
 
 #![allow(dead_code, reason = "each utility uses a subset")]
 
@@ -43,10 +43,12 @@ pub(crate) fn codeset_is_utf8(name: &str) -> bool {
 }
 
 /// Whether the shell's `LC_CTYPE` is a UTF-8 locale the system can load: the
-/// multibyte character rules GNU utilities switch on after `setlocale`.
+/// multibyte character rules GNU utilities switch on after `setlocale`. With no
+/// locale named, Windows' file names and arguments are UTF-8 all the same, as
+/// the shell itself has it.
 pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	let Some(name) = shell_locale(host, "LC_CTYPE") else {
-		return false;
+		return cfg!(windows);
 	};
 	#[cfg(unix)]
 	if !locale_loadable(name, libc::LC_CTYPE_MASK) {

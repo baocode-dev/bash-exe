@@ -569,6 +569,7 @@ use uucore::{
 	display::Quotable,
 	hardware::{HardwareFeature, HasHardwareFeatures as _, SimdPolicy},
 	parser::shortcut_value_parser::ShortcutValueParser,
+	i18n::UEncoding,
 	quoting_style::{self, QuotingStyle},
 };
 
@@ -757,10 +758,7 @@ impl Input {
 			Self::Path(path) => {
 				let path = path.as_os_str();
 				if path.to_string_lossy().contains('\n') {
-					Some(Cow::Owned(quoting_style::locale_aware_escape_name(
-						path,
-						QuotingStyle::SHELL_ESCAPE,
-					)))
+					Some(Cow::Owned(escape_name_wrapper(path).into()))
 				} else {
 					Some(Cow::Borrowed(path))
 				}
@@ -1232,6 +1230,8 @@ fn word_count_from_input(
 		Input::Stdin(_) => word_count_from_reader(&mut host.stdin, settings, buffer),
 		Input::Path(path) => match host.fs().open(host.resolve(path)) {
 			Ok(file) => word_count_from_reader(file, settings, buffer),
+			// Unix opens it and fails to read: it has a line of zeros.
+			Err(error) if error.kind() == io::ErrorKind::IsADirectory => (WordCount::default(), Some(error)),
 			Err(error) => return CountResult::Failure(error),
 		},
 	};
@@ -1316,9 +1316,10 @@ fn files0_iter_file(
 	let file = host.fs().open(host.resolve(path)).map_err(|source| WcError::Io {
 		context: format!(
 			"cannot open {} for reading",
-			quoting_style::locale_aware_escape_name(
+			quoting_style::escape_name(
 				path.as_os_str(),
 				QuotingStyle::SHELL_ESCAPE_QUOTE,
+				UEncoding::Utf8,
 			)
 			.into_string()
 			.expect("escaped names are valid strings")
@@ -1385,7 +1386,7 @@ fn validate_files0(items: Vec<InputIterItem>, source: &Input) -> Vec<InputIterIt
 }
 
 fn escape_name_wrapper(name: &OsStr) -> String {
-	quoting_style::locale_aware_escape_name(name, QuotingStyle::SHELL_ESCAPE)
+	quoting_style::escape_name(name, QuotingStyle::SHELL_ESCAPE, UEncoding::Utf8)
 		.into_string()
 		.expect("All escaped names with the escaping option return valid strings.")
 }

@@ -43,13 +43,22 @@ impl Utility for WhichCli {
 		let mut missing = false;
 		for name in &self.names {
 			let mut found = locate(host, &search_path, name, self.all);
-			// A tool of the shell's own has no file; by this name it runs.
-			if found.is_empty() && cfg!(windows) && runs_in_process(name) {
-				found.push(PathBuf::from(format!("/usr/bin/{name}")));
+			// A tool of the shell's own has no file; by this name it runs. It goes
+			// before Windows' program of the name, as a rule another tool
+			// (`find`, `sort`, `timeout`).
+			if cfg!(windows)
+				&& runs_in_process(name)
+				&& found.first().is_none_or(|first| !crate::extras::is_stand_in(name) && is_windows_own(first))
+			{
+				if !self.all {
+					found.clear();
+				}
+				found.insert(0, PathBuf::from(format!("/usr/bin/{name}")));
 			}
 			missing |= found.is_empty();
 			if !self.silent {
 				for path in found {
+					let path = crate::host::forward_slash_display(&path).unwrap_or(path);
 					let _ = writeln!(host.stdout, "{}", path.display());
 				}
 			}
@@ -61,6 +70,13 @@ impl Utility for WhichCli {
 /// Whether the shell runs `name` itself where no file has it.
 fn runs_in_process(name: &str) -> bool {
 	matches!(name, "bash" | "sh" | "nohup") || crate::extras::kind(name).is_some()
+}
+
+/// Whether `program` is in Windows' own folder.
+fn is_windows_own(program: &Path) -> bool {
+	let spelled = |path: &Path| path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+	std::env::var_os("SystemRoot")
+		.is_some_and(|root| spelled(program).starts_with(&format!("{}/", spelled(Path::new(&root)))))
 }
 
 /// The executables `name` stands for: itself when it contains a directory
@@ -258,5 +274,18 @@ mod tests {
 			run_which(&["tool"], "bin", &cwd),
 			(0, format!("{}\n", tool.display()))
 		);
+	}
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod windows_tests {
+	use std::path::Path;
+
+	#[test]
+	fn windows_own_programs_are_told_by_their_folder() {
+		let root = std::env::var("SystemRoot").unwrap();
+		assert!(super::is_windows_own(Path::new(&format!(r"{}\System32\find.exe", root.to_uppercase()))));
+		assert!(!super::is_windows_own(Path::new(&format!(r"{root}Apps\find.exe"))));
 	}
 }

@@ -633,6 +633,11 @@ impl ShellPaths {
 	/// following them reaches a process's own descriptors, so they stay as
 	/// spelled. `/dev/fd/N` names the descriptor itself and still resolves.
 	pub fn resolve_link(&self, path: impl AsRef<Path>) -> PathBuf {
+		// Windows has none of these links.
+		#[cfg(windows)]
+		if path.as_ref().starts_with("/dev") {
+			return self.resolve(path);
+		}
 		let resolved = self.absolute(path.as_ref());
 		#[cfg(unix)]
 		if let Some(descriptor) = DescriptorPath::parse(&resolved)
@@ -807,8 +812,13 @@ fn virtual_descriptor_path(fd: i32) -> PathBuf {
 pub(crate) fn normalize_shell_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 	#[cfg(windows)]
 	{
-		match msys::native(path, &std::env::temp_dir) {
-			Some(native) => std::borrow::Cow::Owned(native),
+		let temp_dir = || std::env::temp_dir().to_string_lossy().into_owned();
+		match path.to_str().and_then(|path| pi_vfs::posix::alias(path.as_bytes(), temp_dir)) {
+			// Its bytes are parts of UTF-8 strings, cut at separators.
+			Some(native) => {
+				let native = String::from_utf8_lossy(&native).replace('/', "\\");
+				std::borrow::Cow::Owned(PathBuf::from(native))
+			},
 			None => std::borrow::Cow::Borrowed(path),
 		}
 	}
@@ -818,85 +828,6 @@ pub(crate) fn normalize_shell_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 	}
 }
 
-/// MSYS path aliases on Windows; see [`normalize_shell_path`].
-#[cfg(any(windows, test))]
-mod msys {
-	use std::path::PathBuf;
-
-	/// The native spelling of `path`, or `None` when it is no alias.
-	/// `temp_dir` supplies the directory `/tmp` stands for.
-	pub(super) fn native(path: &std::path::Path, temp_dir: &dyn Fn() -> PathBuf) -> Option<PathBuf> {
-		let text = path.to_str()?;
-		if text == "/dev/null" {
-			return Some(PathBuf::from("NUL"));
-		}
-		if let Some((letter, tail)) = pi_vfs::msys_drive(text.as_bytes()) {
-			// `tail` is a suffix of `text` cut after an ASCII `/`.
-			let tail = std::str::from_utf8(tail).ok()?;
-			let mut native = format!("{}:\\", char::from(letter));
-			native.extend(tail.chars().map(|ch| if ch == '/' { '\\' } else { ch }));
-			return Some(PathBuf::from(native));
-		}
-		tmp(text.strip_prefix('/')?, temp_dir)
-	}
-
-	/// `tmp/...` (after the leading `/`) under `temp_dir()`, after resolving
-	/// `.` and `..` as POSIX would; `None` when the result leaves `/tmp`.
-	fn tmp(rest: &str, temp_dir: &dyn Fn() -> PathBuf) -> Option<PathBuf> {
-		let mut stack: Vec<&str> = Vec::new();
-		for name in rest.split(['/', '\\']) {
-			match name {
-				"" | "." => {},
-				".." => {
-					stack.pop();
-				},
-				name if name.contains(':') => return None,
-				name => stack.push(name),
-			}
-		}
-		let (first, inner) = stack.split_first()?;
-		if *first != "tmp" {
-			return None;
-		}
-		let mut native = temp_dir();
-		native.extend(inner);
-		Some(native)
-	}
-
-	#[cfg(test)]
-	mod tests {
-		use std::path::{Path, PathBuf};
-
-		use super::native;
-
-		fn translate(path: &str) -> Option<PathBuf> {
-			native(Path::new(path), &|| PathBuf::from("T"))
-		}
-
-		#[test]
-		fn drive_aliases_become_drive_paths() {
-			assert_eq!(translate("/c/Users/x"), Some(PathBuf::from(r"C:\Users\x")));
-			assert_eq!(translate("/mnt/d/a/b"), Some(PathBuf::from(r"D:\a\b")));
-			assert_eq!(translate("/c"), Some(PathBuf::from(r"C:\")));
-			assert_eq!(translate("/cc/x"), None);
-			assert_eq!(translate("relative/c"), None);
-		}
-
-		#[test]
-		fn tmp_maps_under_the_temp_dir() {
-			assert_eq!(translate("/tmp/f"), Some(PathBuf::from("T").join("f")));
-			assert_eq!(translate("/tmp/../tmp/f"), Some(PathBuf::from("T").join("f")));
-			assert_eq!(translate("/tmp/../etc"), None);
-			assert_eq!(translate("/var/tmp"), None);
-		}
-
-		#[test]
-		fn dev_null_is_the_null_device() {
-			assert_eq!(translate("/dev/null"), Some(PathBuf::from("NUL")));
-			assert_eq!(translate("/dev/nullx"), None);
-		}
-	}
-}
 
 /// Read the calling process's file-creation mask without changing it.
 ///
@@ -1370,6 +1301,20 @@ impl Host {
 		let (commands, request, response) = self.enqueue(command)?;
 		commands.send(request).map_err(|_| cancelled_command())?;
 		Ok(RunningCommand { response })
+	}
+
+	/// Starts the command line `source` as [`Host::spawn_command`] does, with
+	/// its output on a pipe, whose read end is returned.
+	#[cfg(any(unix, windows))]
+	#[allow(dead_code, reason = "awk's and sed's, which may both be left out")]
+	pub fn spawn_reading(&mut self, source: &std::ffi::OsStr) -> io::Result<(io::PipeReader, RunningCommand)> {
+		let (reader, writer) = io::pipe()?;
+		// The command gets the pipe as fd 0 and moves it to fd 1, since a
+		// command line only carries its own stdin.
+		let mut script = OsString::from("exec 1>&0 0</dev/null\n");
+		script.push(source);
+		let running = self.spawn_command(ShellCommand::line(script).stdin(Fd::from(writer)))?;
+		Ok((reader, running))
 	}
 
 	/// Async twin of [`Host::run_command`]; the adapter keeps serving command
@@ -2148,12 +2093,44 @@ pub(crate) fn format_usage(usage: &str) -> String {
 	usage.replace('\n', "\n       ")
 }
 
+/// Whether the lines a tool matches end in `\r\n` as well as `\n`: on Windows,
+/// unless one of its `scripts` (patterns, sed commands) speaks of the `\r`
+/// itself, which then is there for it to see.
+pub(crate) fn takes_crlf<S: AsRef<str>>(scripts: impl IntoIterator<Item = S>) -> bool {
+	cfg!(windows) && !scripts.into_iter().any(|script| mentions_cr(script.as_ref()))
+}
+
+/// Whether `script` has a `\r`, as itself or as an escape.
+fn mentions_cr(script: &str) -> bool {
+	const ESCAPES: [&str; 9] = ["r", "x0d", "x{d}", "x{0d}", "o15", "o015", "015", "d013", "cm"];
+	let mut rest = script;
+	while let Some(at) = rest.find(['\\', '\r']) {
+		if rest.as_bytes()[at] == b'\r' {
+			return true;
+		}
+		let escape = &rest[at + 1..];
+		if ESCAPES
+			.iter()
+			.any(|cr| escape.get(..cr.len()).is_some_and(|start| start.eq_ignore_ascii_case(cr)))
+		{
+			return true;
+		}
+		let mut after = escape.chars();
+		after.next();
+		rest = after.as_str();
+	}
+	false
+}
+
 /// Renders an I/O error the way GNU utilities print `strerror(errno)`: without
 /// Rust's ` (os error N)` suffix, and with POSIX wording for OS errors whose
 /// kind maps to a single errno. Windows reports `ERROR_FILE_NOT_FOUND` as
 /// "The system cannot find the file specified.", which a GNU-emulating
 /// diagnostic must spell "No such file or directory" like everywhere else.
 pub(crate) fn strip_errno(error: &io::Error) -> String {
+	if let Some(text) = pi_vfs::posix::error_text(error) {
+		return text.to_owned();
+	}
 	if error.raw_os_error().is_some()
 		&& let Some(text) = posix_strerror(error.kind())
 	{
@@ -2433,6 +2410,24 @@ struct Prepared<P> {
 	_cancel_on_drop:  CancelOnDrop,
 }
 
+/// Parses `argv` as `getopt` programs do: of an option given twice the last
+/// counts, where clap by itself refuses the second.
+///
+/// The tool's own `try_parse_from` goes first: `env`, `jq` and `sort` read
+/// their arguments themselves.
+fn parse_args<P: clap::Parser>(
+	argv: impl IntoIterator<Item = impl Into<OsString> + Clone> + Clone,
+) -> Result<P, clap::Error> {
+	match P::try_parse_from(argv.clone()) {
+		Err(err) if err.kind() == clap::error::ErrorKind::ArgumentConflict => {
+			let mut command = P::command().args_override_self(true);
+			let mut matches = command.try_get_matches_from_mut(argv)?;
+			P::from_arg_matches_mut(&mut matches).map_err(|err| err.format(&mut command))
+		},
+		parsed => parsed,
+	}
+}
+
 /// Rewrites and parses `argv` and builds the host. `Err` carries the exit
 /// status when the invocation ends early (usage error, `--help`, host
 /// failure).
@@ -2449,7 +2444,7 @@ fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepar
 		},
 	};
 
-	let parsed = match P::try_parse_from(&argv) {
+	let parsed = match parse_args::<P>(&argv) {
 		Ok(parsed) => parsed,
 		Err(err) => {
 			// clap reports `--help` and `--version` as errors; those belong on
@@ -2998,7 +2993,7 @@ pub(crate) async fn run_process<P: Process>(invocation: Invocation) -> i32 {
 
 /// [`run_process`] against an existing context.
 pub(crate) async fn run_process_in<P: Process>(argv: Vec<String>, context: &ProcContext) -> i32 {
-	let command = match P::try_parse_from(argv) {
+	let command = match parse_args::<P>(argv) {
 		Ok(command) => command,
 		Err(error) => {
 			let _ = writeln!(context.stderr(), "{error}");
@@ -3404,7 +3399,7 @@ mod testing {
 				return Err(i32::from(spec.usage_error));
 			},
 		};
-		P::try_parse_from(&full).map_err(|err| {
+		super::parse_args::<P>(&full).map_err(|err| {
 			let rendered = err.to_string();
 			if err.use_stderr() {
 				let _ = write!(host.stderr, "{rendered}");

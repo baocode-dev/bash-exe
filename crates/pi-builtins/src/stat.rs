@@ -1197,9 +1197,9 @@ for details about the options it supports.";
 				Token::Directive { flag, width, precision, format } => {
 					let output = match format {
 						// access rights in octal
-						'a' => OutputType::UnsignedOct(0o7777 & file_mode(meta)),
+						'a' => OutputType::UnsignedOct(0o7777 & meta.mode_at(resolved)),
 						// access rights in human readable form
-						'A' => OutputType::Str(display_permissions_unix(file_mode(meta), true)),
+						'A' => OutputType::Str(display_permissions_unix(meta.mode_at(resolved), true)),
 						// number of blocks allocated (see %B)
 						'b' => unsigned(allocated_blocks(meta, resolved, host.fs())),
 
@@ -1222,12 +1222,12 @@ for details about the options it supports.";
 						// device number in hex
 						'D' => unsigned_hex(meta.dev()),
 						// raw mode in hex
-						'f' => OutputType::UnsignedHex(u64::from(file_mode(meta))),
+						'f' => OutputType::UnsignedHex(u64::from(meta.mode_at(resolved))),
 						// file type
 						#[cfg(unix)]
-						'F' => OutputType::Str(pretty_filetype(file_mode(meta) as mode_t, meta.len())),
+						'F' => OutputType::Str(pretty_filetype(meta.mode_at(resolved) as mode_t, meta.len())),
 						#[cfg(windows)]
-						'F' => OutputType::Str(windows_filetype(file_mode(meta), meta.len())),
+						'F' => OutputType::Str(windows_filetype(meta.mode_at(resolved), meta.len())),
 						// group ID of owner
 						'g' => unsigned(meta.gid().map(u64::from)),
 						// group name of owner
@@ -1453,7 +1453,7 @@ for details about the options it supports.";
 				};
 
 				format!(
-					"  File: %N\n  size: %-10s\tBlocks: %-10b IO Block: %-6o %F\n{device_line}Access: \
+					"  File: %N\n  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\n{device_line}Access: \
 					 (%04a/%10.10A)  Uid: (%5u/%8U)   Gid: (%5g/%8G)\nAccess: %x\nModify: %y\nChange: \
 					 %z\n Birth: %w\n"
 				)
@@ -1884,7 +1884,7 @@ for details about the options it supports.";
 			 st_blocks={} st_flags={flags}",
 			shell_field(meta.dev()),
 			shell_field(meta.ino()),
-			file_mode(meta),
+			meta.mode_at(resolved),
 			shell_field(meta.nlink()),
 			shell_field(meta.uid()),
 			shell_field(meta.gid()),
@@ -2096,42 +2096,15 @@ for details about the options it supports.";
 		metadata_get_time(meta, field)
 	}
 
-	/// POSIX `st_mode` for `%a`/`%A`/`%f`/`%F` and `stat -s`.
-	#[cfg(unix)]
-	fn file_mode(meta: &Metadata) -> u32 {
-		meta.mode()
-	}
-
-	/// POSIX `st_mode` for `%a`/`%A`/`%f`/`%F` and `stat -s`. Host files
-	/// synthesize it from Windows attributes: the file type bits plus a
-	/// best-effort permission mask (read-only files/dirs drop their write
-	/// bits; directories and symlinks are traversable). Providers without
-	/// Windows attributes report their own mode.
-	#[cfg(windows)]
-	fn file_mode(meta: &Metadata) -> u32 {
-		/// `FILE_ATTRIBUTE_READONLY`.
-		const READONLY: u32 = 0x0000_0001;
-		let Some(attributes) = meta.file_attributes() else {
-			return meta.mode();
-		};
-		let readonly = attributes & READONLY != 0;
-		let ft = meta.file_type();
-		if ft.is_symlink() {
-			S_IFLNK | 0o777
-		} else if ft.is_dir() {
-			S_IFDIR | if readonly { 0o555 } else { 0o755 }
-		} else {
-			S_IFREG | if readonly { 0o444 } else { 0o644 }
-		}
-	}
-
 	// POSIX `st_mode` type bits of the synthesized Windows mode.
 	#[cfg(windows)]
 	const S_IFDIR: u32 = 0o040000;
 	#[cfg(windows)]
-	const S_IFREG: u32 = 0o100000;
-	#[cfg(windows)]
 	const S_IFLNK: u32 = 0o120000;
+	#[cfg(windows)]
+	const S_IFCHR: u32 = 0o020000;
+	#[cfg(windows)]
+	const S_IFIFO: u32 = 0o010000;
 
 	/// `%F` for the types a synthesized Windows mode carries, mirroring
 	/// uucore's Unix-only `pretty_filetype`.
@@ -2140,6 +2113,8 @@ for details about the options it supports.";
 		match mode & 0o170000 {
 			S_IFDIR => "directory",
 			S_IFLNK => "symbolic link",
+			S_IFCHR => "character special file",
+			S_IFIFO => "fifo",
 			_ if size == 0 => "regular empty file",
 			_ => "regular file",
 		}

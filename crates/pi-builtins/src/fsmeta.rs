@@ -6,8 +6,12 @@ use pi_vfs::Metadata;
 use uucore::fsext::MetadataTimeField;
 
 /// Formats provider mode bits for `ls`, `stat`, and `find` without requiring native metadata.
-pub(crate) fn display_permissions(metadata: &Metadata, display_file_type: bool) -> String {
-	uucore::fs::display_permissions_unix(metadata.mode(), display_file_type)
+pub(crate) fn display_permissions(
+	metadata: &Metadata,
+	path: &std::path::Path,
+	display_file_type: bool,
+) -> String {
+	uucore::fs::display_permissions_unix(metadata.mode_at(path), display_file_type)
 }
 
 /// Selects an available provider timestamp for metadata-reporting utilities.

@@ -23,6 +23,8 @@ mod host;
 pub use host::read_process_umask;
 #[cfg(windows)]
 pub use host::console_creation_flags;
+#[cfg(any(feature = "util.awk", feature = "util.sed", feature = "util.grep"))]
+mod posix_re;
 mod openfile;
 mod stdio;
 /// The shell's locale categories, shared by the locale-aware utilities.
@@ -32,6 +34,7 @@ mod stdio;
 	feature = "util.du",
 	feature = "util.env",
 	feature = "util.fold",
+	feature = "util.ls",
 	feature = "util.sort",
 	feature = "util.uniq"
 ))]
@@ -98,6 +101,8 @@ mod shasum;
 mod chmod;
 #[cfg(all(feature = "util.chmod", windows))]
 mod chmod_windows;
+#[cfg(all(any(feature = "util.chmod", feature = "util.find"), windows))]
+mod mode_bits;
 #[cfg(feature = "util.cmp")]
 mod cmp;
 #[cfg(feature = "util.comm")]
@@ -128,6 +133,8 @@ mod errno;
 mod fd;
 #[cfg(feature = "util.find")]
 mod find;
+#[cfg(feature = "util.expand")]
+mod expand;
 #[cfg(feature = "util.fold")]
 mod fold;
 #[cfg(feature = "util.grep")]

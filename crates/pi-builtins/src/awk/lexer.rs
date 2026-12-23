@@ -40,6 +40,21 @@ pub(super) enum Func {
 	Systime,
 	Tolower,
 	Toupper,
+	// gawk's.
+	And,
+	Asort,
+	Asorti,
+	Compl,
+	Gensub,
+	Isarray,
+	Lshift,
+	Mktime,
+	Or,
+	Patsplit,
+	Rshift,
+	Strtonum,
+	Typeof,
+	Xor,
 }
 
 impl Func {
@@ -69,6 +84,20 @@ impl Func {
 			Self::Systime => "systime",
 			Self::Tolower => "tolower",
 			Self::Toupper => "toupper",
+			Self::And => "and",
+			Self::Asort => "asort",
+			Self::Asorti => "asorti",
+			Self::Compl => "compl",
+			Self::Gensub => "gensub",
+			Self::Isarray => "isarray",
+			Self::Lshift => "lshift",
+			Self::Mktime => "mktime",
+			Self::Or => "or",
+			Self::Patsplit => "patsplit",
+			Self::Rshift => "rshift",
+			Self::Strtonum => "strtonum",
+			Self::Typeof => "typeof",
+			Self::Xor => "xor",
 		}
 	}
 }
@@ -119,12 +148,14 @@ pub(super) enum Tok {
 	Sub,
 	SubAssign,
 	Begin,
+	BeginFile,
 	Break,
 	Continue,
 	Delete,
 	Do,
 	Else,
 	End,
+	EndFile,
 	Exit,
 	For,
 	Function,
@@ -136,6 +167,7 @@ pub(super) enum Tok {
 	Print,
 	Printf,
 	Return,
+	Switch,
 	While,
 	Builtin(Func),
 	Name,
@@ -190,12 +222,14 @@ impl fmt::Display for Tok {
 			Self::Sub => "-",
 			Self::SubAssign => "-=",
 			Self::Begin => "BEGIN",
+			Self::BeginFile => "BEGINFILE",
 			Self::Break => "break",
 			Self::Continue => "continue",
 			Self::Delete => "delete",
 			Self::Do => "do",
 			Self::Else => "else",
 			Self::End => "END",
+			Self::EndFile => "ENDFILE",
 			Self::Exit => "exit",
 			Self::For => "for",
 			Self::Function => "function",
@@ -207,6 +241,7 @@ impl fmt::Display for Tok {
 			Self::Print => "print",
 			Self::Printf => "printf",
 			Self::Return => "return",
+			Self::Switch => "switch",
 			Self::While => "while",
 			Self::Builtin(func) => func.name(),
 			Self::Name => "name",
@@ -222,12 +257,14 @@ impl fmt::Display for Tok {
 fn keyword(name: &[u8]) -> Option<Tok> {
 	Some(match name {
 		b"BEGIN" => Tok::Begin,
+		b"BEGINFILE" => Tok::BeginFile,
 		b"break" => Tok::Break,
 		b"continue" => Tok::Continue,
 		b"delete" => Tok::Delete,
 		b"do" => Tok::Do,
 		b"else" => Tok::Else,
 		b"END" => Tok::End,
+		b"ENDFILE" => Tok::EndFile,
 		b"exit" => Tok::Exit,
 		b"for" => Tok::For,
 		b"function" | b"func" => Tok::Function,
@@ -266,6 +303,30 @@ fn keyword(name: &[u8]) -> Option<Tok> {
 		b"toupper" => Tok::Builtin(Func::Toupper),
 		_ => return None,
 	})
+}
+
+/// The token of a word gawk adds to the language. Portable programs use these
+/// words as names of their own, so they mean this only before a `(`, and never
+/// in a program that defines a function of that name.
+fn gawk_word(name: &[u8]) -> Option<Tok> {
+	Some(Tok::Builtin(match name {
+		b"switch" => return Some(Tok::Switch),
+		b"and" => Func::And,
+		b"asort" => Func::Asort,
+		b"asorti" => Func::Asorti,
+		b"compl" => Func::Compl,
+		b"gensub" => Func::Gensub,
+		b"isarray" => Func::Isarray,
+		b"lshift" => Func::Lshift,
+		b"mktime" => Func::Mktime,
+		b"or" => Func::Or,
+		b"patsplit" => Func::Patsplit,
+		b"rshift" => Func::Rshift,
+		b"strtonum" => Func::Strtonum,
+		b"typeof" => Func::Typeof,
+		b"xor" => Func::Xor,
+		_ => return None,
+	}))
 }
 
 /// A scanned token: kind, position, and value (the name, number text,
@@ -319,6 +380,17 @@ impl<'a> Lexer<'a> {
 		token
 	}
 
+	/// Whether the program has a `function name`.
+	fn defines(&self, name: &[u8]) -> bool {
+		memchr::memmem::find_iter(self.src, name).any(|at| {
+			let before = self.src[..at].trim_ascii_end();
+			let after = self.src.get(at + name.len());
+			before.len() < at
+				&& (before.ends_with(b"function") || before.ends_with(b"func"))
+				&& !after.is_some_and(|&c| is_name_start(c) || c.is_ascii_digit())
+		})
+	}
+
 	fn illegal(&self, message: &str) -> Token {
 		Token { pos: self.pos, tok: Tok::Illegal, val: message.as_bytes().to_vec() }
 	}
@@ -358,7 +430,11 @@ impl<'a> Lexer<'a> {
 				self.next();
 			}
 			let name = &self.src[start..self.offset - 1];
-			return match keyword(name) {
+			let word = keyword(name).or_else(|| {
+				let called = self.src[self.offset - 1..].trim_ascii_start().starts_with(b"(");
+				gawk_word(name).filter(|_| called && !self.defines(name))
+			});
+			return match word {
 				Some(tok) => Token { pos, tok, val: Vec::new() },
 				None => Token { pos, tok: Tok::Name, val: name.to_vec() },
 			};

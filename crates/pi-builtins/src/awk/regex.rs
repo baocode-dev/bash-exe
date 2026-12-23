@@ -1,57 +1,43 @@
 //! POSIX ERE support: translation of AWK regular expressions to the `regex`
-//! crate's syntax, and POSIX leftmost-longest matching.
-//!
-//! The `regex` crate finds leftmost-first matches; POSIX (and GoAWK, via
-//! `Regexp.Longest`) wants the longest match at the leftmost position. The
-//! leftmost start is the same under both rules, so a match is found with
-//! `regex`, then extended with an anchored `MatchKind::All` lazy DFA search
-//! from that start, whose last match is the longest one.
+//! crate's syntax. Matching is [`PosixRegex`]'s.
 
-use std::{cell::RefCell, fmt::Write as _};
+use std::{cell::OnceCell, fmt::Write as _, rc::Rc};
 
-use regex::bytes::{Regex, RegexBuilder};
-use regex_automata::{
-	Anchored, Input, MatchKind,
-	hybrid::dfa::{Cache, DFA},
-	nfa::thompson,
-	util::syntax,
-};
+use crate::posix_re::{PosixRegex, Span};
 
 /// A compiled AWK regular expression.
 pub(super) struct AwkRegex {
-	re:      Regex,
-	longest: Option<Longest>,
-}
-
-/// The anchored all-matches DFA that extends a leftmost match to the longest.
-struct Longest {
-	dfa:   DFA,
-	cache: RefCell<Cache>,
+	re:      PosixRegex,
+	/// What it was compiled from, without flags.
+	pattern: String,
+	folded:  OnceCell<Option<Rc<Self>>>,
 }
 
 impl AwkRegex {
 	/// Compiles AWK ERE source `src`.
 	pub fn new(src: &[u8]) -> Result<Self, String> {
-		let pattern = translate(src)?;
-		let re = RegexBuilder::new(&pattern)
-			.dot_matches_new_line(true)
-			.build()
-			.map_err(|err| format!("invalid regex {:?}: {}", String::from_utf8_lossy(src), first_line(&err.to_string())))?;
-		let longest = if src.iter().any(|c| matches!(c, b'|' | b'*' | b'+' | b'?' | b'{')) {
-			DFA::builder()
-				.configure(DFA::config().match_kind(MatchKind::All))
-				.syntax(syntax::Config::new().dot_matches_new_line(true).utf8(false))
-				.thompson(thompson::Config::new().utf8(false))
-				.build(&pattern)
-				.ok()
-				.map(|dfa| {
-					let cache = RefCell::new(dfa.create_cache());
-					Longest { dfa, cache }
-				})
-		} else {
-			None
-		};
-		Ok(Self { re, longest })
+		Self::build(translate(src)?, "s")
+			.map_err(|err| format!("invalid regex {:?}: {}", String::from_utf8_lossy(src), first_line(&err.to_string())))
+	}
+
+	/// Compiles `regex` crate source under `flags`.
+	fn build(pattern: String, flags: &str) -> Result<Self, regex::Error> {
+		let re = PosixRegex::new(&format!("(?{flags}){pattern}"))?;
+		Ok(Self { re, pattern, folded: OnceCell::new() })
+	}
+
+	/// This regex ignoring case (`IGNORECASE`), compiled when first asked for.
+	pub fn folded(self: &Rc<Self>) -> Rc<Self> {
+		self.folded
+			.get_or_init(|| Self::build(self.pattern.clone(), "si").ok().map(Rc::new))
+			.as_ref()
+			.map_or_else(|| Rc::clone(self), Rc::clone)
+	}
+
+	/// What each group matched within `found`, a match [`Self::find_at`] gave
+	/// (group 0).
+	pub fn groups(&self, hay: &[u8], found: Span) -> Vec<Option<Span>> {
+		self.re.groups(hay, found)
 	}
 
 	/// A regex matching `literal` exactly.
@@ -63,8 +49,7 @@ impl AwkRegex {
 				let _ = write!(pattern, "(?-u:\\x{byte:02X})");
 			}
 		}
-		let re = Regex::new(&pattern).map_err(|err| first_line(&err.to_string()))?;
-		Ok(Self { re, longest: None })
+		Self::build(pattern, "s").map_err(|err| first_line(&err.to_string()))
 	}
 
 	pub fn is_match(&self, hay: &[u8]) -> bool {
@@ -72,16 +57,8 @@ impl AwkRegex {
 	}
 
 	/// The leftmost-longest match starting at or after `start`.
-	pub fn find_at(&self, hay: &[u8], start: usize) -> Option<(usize, usize)> {
-		let found = self.re.find_at(hay, start)?;
-		let (begin, mut end) = (found.start(), found.end());
-		if let Some(longest) = &self.longest {
-			let input = Input::new(hay).range(begin..).anchored(Anchored::Yes);
-			if let Ok(Some(half)) = longest.dfa.try_search_fwd(&mut longest.cache.borrow_mut(), &input) {
-				end = end.max(half.offset());
-			}
-		}
-		Some((begin, end))
+	pub fn find_at(&self, hay: &[u8], start: usize) -> Option<Span> {
+		self.re.find_at(hay, start)
 	}
 }
 
@@ -178,9 +155,8 @@ fn translate(src: &[u8]) -> Result<String, String> {
 				let interval = interval_len(&src[i..]);
 				match (interval, prev) {
 					(Some(len), Prev::Atom) => {
-						let text = std::str::from_utf8(&src[i..i + len]).unwrap_or("");
 						prev = Prev::Quant(out.len());
-						out.push_str(text);
+						out.push_str(std::str::from_utf8(&src[i..i + len]).unwrap_or(""));
 						i += len;
 						continue;
 					},
@@ -206,7 +182,7 @@ fn translate(src: &[u8]) -> Result<String, String> {
 }
 
 /// Length of an interval expression `{n}`, `{n,}` or `{n,m}` at the start of
-/// `src`, if there is one.
+/// `src`, if there is one. `{,m}` is text to gawk, unlike GNU's grep and sed.
 fn interval_len(src: &[u8]) -> Option<usize> {
 	let mut i = 1;
 	let digits = |i: &mut usize| {
@@ -416,6 +392,7 @@ mod tests {
 		assert_eq!(translate(b"[]a]").unwrap(), "[\\]a]");
 		assert_eq!(translate(b"[^]a]").unwrap(), "[^\\]a]");
 		assert_eq!(translate(b"a{2,3}").unwrap(), "a{2,3}");
+		assert_eq!(translate(b"a{,3}").unwrap(), "a\\{,3\\}");
 		assert_eq!(translate(b"{x").unwrap(), "\\{x");
 		assert_eq!(translate(b"*a").unwrap(), "\\*a");
 		assert_eq!(translate(b"a+?").unwrap(), "a*");

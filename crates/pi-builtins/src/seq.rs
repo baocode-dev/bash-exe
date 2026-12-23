@@ -613,7 +613,6 @@ fn seq_main(matches: &ArgMatches, host: &mut Host) -> Result<(), Box<dyn Error>>
 			let precision_value = precision.unwrap_or(0);
 			first
 				.num_integral_digits
-				.max(increment.num_integral_digits)
 				.max(last.num_integral_digits)
 				+ if precision_value > 0 {
 					precision_value + 1
@@ -870,6 +869,13 @@ mod tests {
 	#[test]
 	fn equal_width_pads_with_zeros() {
 		assert_eq!(run(&["-w", "8", "10"]), (0, "08\n09\n10\n".into(), String::new()));
+	}
+
+	#[test]
+	fn equal_width_ignores_the_width_of_the_increment() {
+		assert_eq!(run(&["-w", "1", "10", "5"]), (0, "1\n".into(), String::new()));
+		assert_eq!(run(&["-w", "5", "-2", "1"]), (0, "5\n3\n1\n".into(), String::new()));
+		assert_eq!(run(&["-w", "1", "10.5", "12"]), (0, "01.0\n11.5\n".into(), String::new()));
 	}
 
 	#[test]

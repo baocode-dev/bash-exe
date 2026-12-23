@@ -220,6 +220,7 @@ default = ["utils"]
 "util.env" = []
 "util.fd" = []
 "util.find" = []
+"util.expand" = []
 "util.fold" = []
 "util.grep" = ["util.bre"]
 "util.head" = []
@@ -321,6 +322,7 @@ utils = [
   "util.env",
   "util.fd",
   "util.find",
+  "util.expand",
   "util.fold",
   "util.grep",
   "util.head",

@@ -352,6 +352,7 @@ async fn every_utility_builtin_is_registered_under_its_own_name() {
 		"env",
 		#[cfg(unix)]
 		"errno",
+		"expand",
 		"expr",
 		"factor",
 		"fd",
@@ -437,6 +438,7 @@ async fn every_utility_builtin_is_registered_under_its_own_name() {
 		"tsort",
 		"tty",
 		"uname",
+		"unexpand",
 		"uniq",
 		"unix2dos",
 		"unxz",

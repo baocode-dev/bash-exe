@@ -119,6 +119,10 @@ pub(crate) fn bre_to_ere(pattern: &str, backrefs: Backrefs) -> Result<String, Br
 						return Err(BreError::RepetitionOperandMissing);
 					}
 					result.push('{'); // Brace quantifier start
+					// `\{,n\}` is from none on; the engines read `{,n}` as text.
+					if chars.peek() == Some(&',') {
+						result.push('0');
+					}
 				},
 				Some('}') => {
 					chars.next();
@@ -233,6 +237,33 @@ pub(crate) fn bre_to_ere(pattern: &str, backrefs: Backrefs) -> Result<String, Br
 	}
 
 	Ok(result)
+}
+
+/// `pattern`, a BRE or an ERE, with GNU's `` \` `` and `\'` (the start and the
+/// end of the text searched) spelled `start` and `end`. The engines take them
+/// for the plain characters.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+pub(crate) fn text_anchors<'p>(pattern: &'p str, start: &str, end: &str) -> std::borrow::Cow<'p, str> {
+	if !pattern.contains(r"\`") && !pattern.contains(r"\'") {
+		return std::borrow::Cow::Borrowed(pattern);
+	}
+	let mut result = String::with_capacity(pattern.len() + 4);
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		result.push(c);
+		match c {
+			'\\' => match chars.next() {
+				Some(anchor @ ('`' | '\'')) => {
+					result.pop();
+					result.push_str(if anchor == '`' { start } else { end });
+				},
+				escaped => result.extend(escaped),
+			},
+			'[' => result.extend(take_bracket_expression(&mut chars, false)),
+			_ => {},
+		}
+	}
+	std::borrow::Cow::Owned(result)
 }
 
 /// Whether the rest of the pattern ends the current branch.
@@ -361,6 +392,14 @@ pub(crate) fn ere_literalize_braces(pattern: &str) -> std::borrow::Cow<'_, str> 
 				},
 				None => result.push('['),
 			},
+			// `{,n}` is from none on, and a literal with nothing before it.
+			'{' if chars.peek() == Some(&',')
+				&& opens_interval(&chars.clone().collect::<String>())
+				&& !ere_repetition_operand_missing(&format!("{result}*")) =>
+			{
+				result.push_str("{0");
+				rewrote = true;
+			},
 			'{' if !chars.peek().is_some_and(char::is_ascii_digit) => {
 				result.push_str(r"\{");
 				rewrote = true;
@@ -370,6 +409,42 @@ pub(crate) fn ere_literalize_braces(pattern: &str) -> std::borrow::Cow<'_, str> 
 	}
 
 	if rewrote { std::borrow::Cow::Owned(result) } else { std::borrow::Cow::Borrowed(pattern) }
+}
+
+/// Whether `pattern`, a BRE or an ERE, refers back to a group (`\1`).
+#[cfg(feature = "util.grep")]
+pub(crate) fn has_backref(pattern: &str) -> bool {
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' if matches!(chars.next(), Some('1'..='9')) => return true,
+			'[' => {
+				take_bracket_expression(&mut chars, false);
+			},
+			_ => {},
+		}
+	}
+	false
+}
+
+/// An ERE with GNU's `\<` and `\>` as PCRE spells them.
+#[cfg(feature = "util.grep")]
+pub(crate) fn ere_to_pcre(pattern: &str) -> String {
+	let mut result = String::with_capacity(pattern.len());
+	let mut chars = pattern.chars();
+	while let Some(c) = chars.next() {
+		result.push(c);
+		if c != '\\' {
+			continue;
+		}
+		match chars.next() {
+			Some('<') => result.push_str(r"b(?=\w)"),
+			Some('>') => result.push_str(r"b(?<=\w)"),
+			Some(c) => result.push(c),
+			None => {},
+		}
+	}
+	result
 }
 
 /// True when an ERE contains a repetition operator with nothing to repeat.
@@ -423,7 +498,8 @@ pub(crate) fn ere_repetition_operand_missing(pattern: &str) -> bool {
 			// rejected patterns the real tool accepts.
 			'{' => {
 				let rest: String = chars.clone().collect();
-				if opens_interval(&rest) {
+				// GNU takes a `{,n}` with nothing before it, unlike `{n}`.
+				if opens_interval(&rest) && (has_atom || !rest.starts_with(',')) {
 					if !has_atom {
 						return true;
 					}
@@ -438,7 +514,7 @@ pub(crate) fn ere_repetition_operand_missing(pattern: &str) -> bool {
 }
 
 /// Whether `rest`, the text just past a `{`, completes a valid interval:
-/// `n}`, `n,}` or `n,m}`. Anything else leaves the `{` a literal.
+/// `n}`, `n,}`, `,m}` or `n,m}`. Anything else leaves the `{` a literal.
 #[cfg(feature = "util.grep")]
 fn opens_interval(rest: &str) -> bool {
 	let mut chars = rest.chars().peekable();
@@ -447,7 +523,7 @@ fn opens_interval(rest: &str) -> bool {
 		chars.next();
 		digits += 1;
 	}
-	if digits == 0 {
+	if digits == 0 && chars.peek() != Some(&',') {
 		return false;
 	}
 	if chars.peek() == Some(&',') {

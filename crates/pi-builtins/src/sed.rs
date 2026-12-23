@@ -24,7 +24,9 @@ pub mod command {
 // file that was distributed with this source code.
 
 use std::path::PathBuf; // For file descriptors and equivalent
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, io::BufReader, rc::Rc};
+
+use pi_vfs::File;
 
 use crate::{host::ShellPaths, sed::error_handling::SedResult};
 
@@ -55,6 +57,10 @@ pub struct ProcessingContext {
 	pub sandbox:          bool,
 	pub unbuffered:       bool,
 	pub null_data:        bool,
+	/// Bytes as they are: a `\r` before the newline belongs to the line.
+	pub binary:           bool,
+	/// Whether `\r\n` ends a line like `\n`; such lines go out as they came.
+	pub crlf:             bool,
 	/// Resolves paths embedded in scripts (`r`, `w`, `s///w`, `-f`) the way
 	/// the shell would open them, and supplies the filesystem that every
 	/// sed file access (including `-i`) goes through.
@@ -63,10 +69,12 @@ pub struct ProcessingContext {
 	// Other context
 	/// Currently processed input file name (not script) in quoted form
 	pub input_name:           String,
+	/// That file as it was named (`F`)
+	pub input_file:           PathBuf,
+	/// The files `R` reads by the line; none for one that cannot be read
+	pub line_files:           Rc<RefCell<HashMap<PathBuf, Option<BufReader<File>>>>>,
 	/// Current input line number
 	pub line_number:          usize,
-	/// True if this is the last address of a range
-	pub last_address:         bool,
 	/// True if the line read is the last line
 	pub last_line:            bool,
 	/// True if the file is the last file of the ones specified
@@ -94,11 +102,19 @@ pub struct ProcessingContext {
 	pub append_elements:      Vec<AppendElement>,
 }
 
+impl ProcessingContext {
+	/// What ends a line, in the pattern space as well: NUL under `-z`.
+	pub const fn line_end(&self) -> char {
+		if self.null_data { '\0' } else { '\n' }
+	}
+}
+
 #[derive(Clone, Debug)]
 /// Elements that shall be appended at the end of each command processing cycle
 pub enum AppendElement {
 	Text(Rc<str>), // The specified text string
 	Path(PathBuf), // The contents of the specified file path
+	Line(String, bool), // A line of a file, and whether it had its newline
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -115,7 +131,7 @@ pub enum Address {
 	Line(usize),       // Specific line
 	RelLine(usize),    // Relative line
 	Last,              // Last line
-	StepMatch(usize),  // Lines matching specified step from first
+	Step(usize, usize), // Every so many lines from the first (`first~step`)
 	StepEnd(usize),    // Range ending at specified step from first
 }
 
@@ -125,6 +141,60 @@ pub enum ReplacementPart {
 	Literal(String), // Normal text
 	WholeMatch,      // &
 	Group(u32),      // \1 to \9
+	Case(CaseChange), // \U \L \u \l \E
+}
+
+/// GNU's case conversions in a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseChange {
+	/// `\U`: upper case from here on.
+	Upper,
+	/// `\L`: lower case from here on.
+	Lower,
+	/// `\u`: the next character in upper case.
+	UpperNext,
+	/// `\l`: the next character in lower case.
+	LowerNext,
+	/// `\E`: ends `\U` and `\L`.
+	End,
+}
+
+/// A replacement being put together, its case conversions applied.
+#[derive(Default)]
+struct Replaced {
+	text: String,
+	/// [`CaseChange::Upper`] or [`CaseChange::Lower`] in force.
+	all:  Option<CaseChange>,
+	/// [`CaseChange::UpperNext`] or [`CaseChange::LowerNext`] waiting.
+	next: Option<CaseChange>,
+}
+
+impl Replaced {
+	fn change(&mut self, change: CaseChange) {
+		match change {
+			CaseChange::Upper | CaseChange::Lower => self.all = Some(change),
+			CaseChange::UpperNext | CaseChange::LowerNext => self.next = Some(change),
+			CaseChange::End => self.all = None,
+		}
+	}
+
+	fn push_str(&mut self, mut text: &str) {
+		if let Some(first) = text.chars().next()
+			&& let Some(next) = self.next.take()
+		{
+			if next == CaseChange::UpperNext {
+				self.text.extend(first.to_uppercase());
+			} else {
+				self.text.extend(first.to_lowercase());
+			}
+			text = &text[first.len_utf8()..];
+		}
+		match self.all {
+			Some(CaseChange::Upper) => self.text.push_str(&text.to_uppercase()),
+			Some(_) => self.text.push_str(&text.to_lowercase()),
+			None => self.text.push_str(text),
+		}
+	}
 }
 
 // The maximum value allowed in regex quantifier
@@ -173,7 +243,7 @@ impl ReplacementTemplate {
 	/// Returns an error if a backreference in the template was not matched by
 	/// the RE.
 	pub fn apply_captures(&self, command: &Command, caps: &Captures) -> SedResult<String> {
-		let mut result = String::new();
+		let mut result = Replaced::default();
 
 		// Invalid group numbers may end here through (unkown at compile time)
 		// reused REs.
@@ -187,6 +257,7 @@ impl ReplacementTemplate {
 		for part in &self.parts {
 			match part {
 				ReplacementPart::Literal(s) => result.push_str(s),
+				ReplacementPart::Case(change) => result.change(*change),
 
 				ReplacementPart::WholeMatch => {
 					result.push_str(caps.get(0)?.map_or_default(|m| m.as_str()));
@@ -199,16 +270,17 @@ impl ReplacementTemplate {
 			}
 		}
 
-		Ok(result)
+		Ok(result.text)
 	}
 
 	/// Apply the template to the given RE single match.
 	pub fn apply_match(&self, m: &Match) -> String {
-		let mut result = String::new();
+		let mut result = Replaced::default();
 
 		for part in &self.parts {
 			match part {
 				ReplacementPart::Literal(s) => result.push_str(s),
+				ReplacementPart::Case(change) => result.change(*change),
 
 				ReplacementPart::WholeMatch => result.push_str(m.as_str()),
 
@@ -217,7 +289,7 @@ impl ReplacementTemplate {
 				},
 			}
 		}
-		result
+		result.text
 	}
 }
 
@@ -226,12 +298,24 @@ impl ReplacementTemplate {
 pub struct Substitution {
 	pub regex:       Option<Rc<Regex>>,   // Regular expression
 	pub replacement: ReplacementTemplate, // Specified broken-down replacement
-	pub occurrence:  usize,               // Which occurrence to substitute
+	pub occurrence:  usize,               // Which occurrence to substitute (0: all)
+	pub onwards:     bool,                // Every later one too (`2g`)
 	pub print_flag:  bool,                // True if 'p' flag
 	pub ignore_case: bool,                // True if 'I' flag
 	pub execute:     bool,                // True if 'e' flag (GNU extension)
 	pub multiline:   bool,                // True if 'm' or 'M' flag (GNU extension)
 	pub write_file:  Option<Rc<RefCell<NamedWriter>>>, // Writer to file if 'w' flag is used
+}
+
+impl Substitution {
+	/// Sets which occurrences are replaced, from the numeric and `g` flags.
+	pub fn replace_from(&mut self, number: Option<usize>, global: bool) {
+		self.occurrence = match number {
+			None | Some(1) if global => 0,
+			number => number.unwrap_or(1),
+		};
+		self.onwards = global && self.occurrence > 0;
+	}
 }
 
 /// The block of the first and most common Unicode characters:
@@ -288,6 +372,17 @@ impl Transliteration {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+/// Where a command's two-address range is.
+pub enum RangeState {
+	/// Its first address has not matched yet.
+	Idle,
+	/// It began at this line.
+	Active(usize),
+	/// It is over. One that starts at a line number does not start again.
+	Over,
+}
+
 #[derive(Debug)]
 /// An internally compiled command.
 pub struct Command {
@@ -295,7 +390,7 @@ pub struct Command {
 	pub addr1:      Option<Address>,              // Start address
 	pub addr2:      Option<Address>,              // End address
 	pub non_select: bool,                         // True if '!'
-	pub start_line: Option<usize>,                // Start line number (or None if unlatched)
+	pub range:      RangeState,                   // Where a two-address range is
 	pub data:       CommandData,                  // Command-specific data
 	pub next:       Option<Rc<RefCell<Command>>>, // Pointer to next command
 	pub location:   ScriptLocation,               // Command's definition location
@@ -308,7 +403,7 @@ impl Default for Command {
 			addr1:      None,
 			addr2:      None,
 			non_select: false,
-			start_line: None,
+			range:      RangeState::Idle,
 			data:       CommandData::None,
 			next:       None,
 			location:   ScriptLocation::default(),
@@ -343,8 +438,10 @@ pub enum CommandData {
 pub struct InputAction {
 	/// Next command to execute (rather than commands from start)
 	pub next_command: Option<Rc<RefCell<Command>>>,
-	/// Data to prepend to the read contents
-	pub prepend:      String,
+	/// What `N` joins the next line to; none after `n`, which has written it
+	pub prepend:      Option<String>,
+	/// Whether a newline ended the last line read
+	pub has_newline:  bool,
 }
 
 #[cfg(test)]
@@ -582,7 +679,7 @@ use crate::openfile::OpenFile;
 use crate::host::ShellPaths;
 use crate::sed::{
 	command::{
-		Address, Command, CommandData, ProcessingContext, RegexMode, ReplacementPart,
+		Address, CaseChange, Command, CommandData, ProcessingContext, RegexMode, ReplacementPart,
 		ReplacementTemplate, Substitution, Transliteration,
 	},
 	delimited_parser::{parse_char_escape, parse_regex, parse_transliteration},
@@ -650,6 +747,7 @@ fn compile_with_provider(
 
 	let mut empty_line = ScriptCharProvider::new("");
 	let result = compile_sequence(&mut make_providers, &mut empty_line, context)?;
+	context.crlf = make_providers.crlf && !context.binary && !context.null_data;
 
 	// Comment-out the following to show the compiled script.
 	#[cfg(any())]
@@ -793,8 +891,8 @@ fn resolve_branch_targets(
 			resolve_branch_targets(Some(sub_head.clone()), context)?;
 		}
 
-		// Only for 't' or 'b' commands:
-		if matches!(cmd.code, 't' | 'b') {
+		// Only for the commands that branch:
+		if matches!(cmd.code, 't' | 'T' | 'b') {
 			// Take ownership of the current data
 			let old_data = mem::replace(&mut cmd.data, CommandData::None);
 
@@ -926,58 +1024,15 @@ fn compile_address_range(
 	}
 
 	line.eat_spaces();
-	if n_addr == 1 && !line.eol() && matches!(line.current(), ',' | '~') {
-		let is_step_match = line.current() == '~'; // E.g. 0~2: Pick even-numbered lines
+	if n_addr == 1 && !line.eol() && line.current() == ',' {
 		line.advance();
 		line.eat_spaces();
-		let is_step_end = if line.current() == '~' {
-			// E.g. /foo/,~10: Start at foo, include all lines until multiple of 10 is
-			// reached.
-			line.advance();
-			line.eat_spaces();
-			true
-		} else {
-			false
-		};
-
-		if (is_step_match || is_step_end) && context.posix {
-			// ~ steps are a GNU extension.
-			return compilation_error(lines, line, "~step is invalid in POSIX mode");
+		let addr2 = compile_address(lines, line, context)?;
+		if is_line0 && !matches!(addr2, Address::Re(_)) {
+			return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
 		}
-
-		// Look for second address.
-		if !line.eol() {
-			let addr2 = compile_address(lines, line, context)?;
-			// Set step_n to the number specified in the (required numeric) address.
-			let step_n = if is_step_match || is_step_end {
-				match addr2 {
-					Address::Line(n) => n,
-					_ => {
-						return compilation_error(
-							lines,
-							line,
-							"~step can only be specified on numeric addresses",
-						);
-					},
-				}
-			} else {
-				0 // dummy, not used
-			};
-
-			if is_line0 && !matches!(addr2, Address::Re(_)) && !is_step_match {
-				return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
-			}
-
-			// If needed, transform Address::Line into Address::Step*.
-			cmd.addr2 = if is_step_match {
-				Some(Address::StepMatch(step_n))
-			} else if is_step_end {
-				Some(Address::StepEnd(step_n))
-			} else {
-				Some(addr2)
-			};
-			n_addr += 1;
-		}
+		cmd.addr2 = Some(addr2);
+		n_addr += 1;
 	}
 
 	// Zero-address read command check
@@ -996,14 +1051,7 @@ fn compile_address_range(
 /// Read the line's remaining characters as a file path and return it.
 fn read_file_path(lines: &ScriptLineProvider, line: &mut ScriptCharProvider) -> SedResult<PathBuf> {
 	line.advance(); // Skip the command/w character
-	line.eat_spaces(); // Skip any leading whitespace
-
-	let mut path = String::new();
-	while !line.eol() {
-		path.push(line.current());
-		line.advance();
-	}
-
+	let path = rest_of_line(line);
 	if path.is_empty() {
 		compilation_error(lines, line, "missing file path")
 	} else {
@@ -1014,14 +1062,13 @@ fn read_file_path(lines: &ScriptLineProvider, line: &mut ScriptCharProvider) -> 
 }
 
 /// Compile and return a single range address specification.
-// Due to their irregular syntax ~ addresses are returned as Line() and adjusted
-// in compile_address_range().
 fn compile_address(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
 	context: &ProcessingContext,
 ) -> SedResult<Address> {
 	let mut icase = false;
+	let mut multiline = false;
 
 	if line.eol() {
 		return compilation_error(lines, line, "expected context address");
@@ -1044,12 +1091,14 @@ fn compile_address(
 			line.advance();
 
 			line.eat_spaces();
-			if !line.eol() && line.current() == 'I' {
-				icase = true;
+			while !line.eol() && matches!(line.current(), 'I' | 'M') {
+				icase |= line.current() == 'I';
+				multiline |= line.current() == 'M';
 				line.advance();
+				line.eat_spaces();
 			}
 
-			Ok(Address::Re(compile_regex(lines, line, &re, context, icase, false)?.map(Rc::new)))
+			Ok(Address::Re(compile_regex(lines, line, &re, context, icase, multiline)?.map(Rc::new)))
 		},
 		'$' => {
 			line.advance();
@@ -1060,12 +1109,40 @@ fn compile_address(
 			let number = parse_number(lines, line, true)?.unwrap();
 			Ok(Address::RelLine(number))
 		},
-		c if c.is_ascii_digit() => {
-			let number = parse_number(lines, line, true)?.unwrap();
-			Ok(Address::Line(number))
+		'~' => {
+			reject_step_in_posix(lines, line, context)?;
+			line.advance();
+			line.eat_spaces();
+			Ok(Address::StepEnd(parse_number(lines, line, true)?.unwrap()))
 		},
-		_ => panic!("invalid context address"),
+		c if c.is_ascii_digit() => {
+			let first = parse_number(lines, line, true)?.unwrap();
+			line.eat_spaces();
+			if line.eol() || line.current() != '~' {
+				return Ok(Address::Line(first));
+			}
+			reject_step_in_posix(lines, line, context)?;
+			line.advance();
+			line.eat_spaces();
+			Ok(match parse_number(lines, line, true)?.unwrap() {
+				0 => Address::Line(first),
+				step => Address::Step(first, step),
+			})
+		},
+		_ => compilation_error(lines, line, "expected context address"),
 	}
+}
+
+/// Fails in POSIX mode, where `~` addresses, a GNU extension, are not known.
+fn reject_step_in_posix(
+	lines: &ScriptLineProvider,
+	line: &ScriptCharProvider,
+	context: &ProcessingContext,
+) -> SedResult<()> {
+	if context.posix {
+		return compilation_error(lines, line, "~step is invalid in POSIX mode");
+	}
+	Ok(())
 }
 
 /// Parse and return the decimal number at the current line position.
@@ -1103,19 +1180,22 @@ fn parse_command_ending(
 	line: &mut ScriptCharProvider,
 	cmd: &mut Command,
 ) -> SedResult<()> {
-	if !line.eol() && line.current() == ';' {
-		line.advance();
+	line.eat_spaces();
+	if line.eol() {
 		return Ok(());
 	}
-
-	if !line.eol() {
-		return compilation_error(
-			lines,
-			line,
-			format!("extra characters at the end of the {} command", cmd.code),
-		);
+	match line.current() {
+		';' => line.advance(),
+		// The end of the block or a comment, which the caller reads.
+		'}' | '#' => {},
+		_ => {
+			return compilation_error(
+				lines,
+				line,
+				format!("extra characters at the end of the {} command", cmd.code),
+			);
+		},
 	}
-
 	Ok(())
 }
 
@@ -1135,6 +1215,7 @@ fn compile_regex(
 	if pattern.is_empty() {
 		return Ok(None);
 	}
+	let pattern = &*crate::bre::text_anchors(pattern, r"\A", r"\z");
 
 	// Convert basic to extended regular expression if needed. A BRE the
 	// dialect cannot express is a compilation error, matching real sed:
@@ -1229,6 +1310,20 @@ pub fn compile_replacement(
 						// Literal delimiter
 						v if v == delimiter => {
 							literal.push(line.current());
+							line.advance();
+						},
+
+						c @ ('U' | 'L' | 'u' | 'l' | 'E') => {
+							if !literal.is_empty() {
+								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							}
+							parts.push(ReplacementPart::Case(match c {
+								'U' => CaseChange::Upper,
+								'L' => CaseChange::Lower,
+								'u' => CaseChange::UpperNext,
+								'l' => CaseChange::LowerNext,
+								_ => CaseChange::End,
+							}));
 							line.advance();
 						},
 
@@ -1383,9 +1478,11 @@ pub fn compile_subst_flags(
 	sandbox: bool,
 	paths: &ShellPaths,
 ) -> SedResult<()> {
-	let mut seen_g_or_n = false;
+	let mut global = false;
+	let mut number = None;
 
 	subst.occurrence = 1; // default
+	subst.onwards = false;
 	subst.print_flag = false;
 	subst.ignore_case = false;
 	subst.execute = false;
@@ -1400,19 +1497,18 @@ pub fn compile_subst_flags(
 
 		match line.current() {
 			'g' => {
-				if seen_g_or_n {
-					return compilation_error(
-						lines,
-						line,
-						"multiple 'g' or numeric flags in substitute command",
-					);
+				if global {
+					return compilation_error(lines, line, "multiple 'g' flags in substitute command");
 				}
-				seen_g_or_n = true;
-				subst.occurrence = 0;
+				global = true;
+				subst.replace_from(number, global);
 				line.advance();
 			},
 
 			'p' => {
+				if subst.print_flag {
+					return compilation_error(lines, line, "multiple 'p' flags in substitute command");
+				}
 				subst.print_flag = true;
 				line.advance();
 			},
@@ -1446,17 +1542,17 @@ pub fn compile_subst_flags(
 			},
 
 			_c @ '1'..='9' => {
-				if seen_g_or_n {
+				if number.is_some() {
 					return compilation_error(
 						lines,
 						line,
-						"multiple 'g' or numeric flags in substitute command",
+						"multiple numeric flags in substitute command",
 					);
 				}
 
-				let mut number = 0usize;
+				let mut value = 0usize;
 				while !line.eol() && line.current().is_ascii_digit() {
-					number = number
+					value = value
 						.checked_mul(10)
 						.and_then(|n| n.checked_add(line.current().to_digit(10).unwrap() as usize))
 						.ok_or_else(|| {
@@ -1466,8 +1562,8 @@ pub fn compile_subst_flags(
 					line.advance();
 				}
 
-				subst.occurrence = number;
-				seen_g_or_n = true;
+				number = Some(value);
+				subst.replace_from(number, global);
 			},
 
 			'w' => {
@@ -1480,7 +1576,7 @@ pub fn compile_subst_flags(
 				return Ok(()); // 'w' is the last flag allowed
 			},
 
-			';' | '\n' => break,
+			';' | '\n' | '}' | '#' => break,
 
 			other => {
 				return compilation_error(lines, line, format!("invalid substitute flag: '{other}'"));
@@ -1539,7 +1635,7 @@ fn compile_empty_command(
 	Ok(CommandHandling::Continue)
 }
 
-// Handles r
+// Handles r R
 fn compile_read_file_command(
 	lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
@@ -1555,7 +1651,7 @@ fn compile_read_file_command(
 }
 
 
-// Handles w
+// Handles w W
 fn compile_write_file_command(
 	lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
@@ -1569,6 +1665,49 @@ fn compile_write_file_command(
 	let path = read_file_path(lines, line)?;
 	cmd.data = CommandData::NamedWriter(NamedWriter::new(path, &context.paths, location)?);
 	Ok(CommandHandling::Continue)
+}
+
+// Handles e
+fn compile_execute_command(
+	lines: &mut ScriptLineProvider,
+	line: &mut ScriptCharProvider,
+	cmd: &mut Command,
+	context: &mut ProcessingContext,
+) -> SedResult<CommandHandling> {
+	if context.sandbox {
+		return compilation_error(lines, line, ERR_SANDBOX);
+	}
+	line.advance(); // move past 'e'
+	cmd.data = CommandData::Text(Rc::from(rest_of_line(line)));
+	Ok(CommandHandling::Continue)
+}
+
+/// Compiles `v`, which asks for a version of GNU sed: this one is taken to do.
+// Handles v
+fn compile_version_command(
+	lines: &mut ScriptLineProvider,
+	line: &mut ScriptCharProvider,
+	cmd: &mut Command,
+	_context: &mut ProcessingContext,
+) -> SedResult<CommandHandling> {
+	line.advance(); // move past 'v'
+	line.eat_spaces();
+	while !line.eol() && matches!(line.current(), '0'..='9' | '.') {
+		line.advance();
+	}
+	parse_command_ending(lines, line, cmd)?;
+	Ok(CommandHandling::Continue)
+}
+
+/// The rest of the line, without the blanks before it.
+fn rest_of_line(line: &mut ScriptCharProvider) -> String {
+	line.eat_spaces();
+	let mut rest = String::new();
+	while !line.eol() {
+		rest.push(line.current());
+		line.advance();
+	}
+	rest
 }
 
 // Handles {
@@ -1585,7 +1724,7 @@ fn compile_block_command(
 	Ok(CommandHandling::Continue)
 }
 
-// Handles b, t, :
+// Handles b, t, T, :
 fn compile_label_command(
 	lines: &mut ScriptLineProvider,
 	line: &mut ScriptCharProvider,
@@ -1844,17 +1983,21 @@ fn get_cmd_spec(
 			Ok(CommandSpec { n_addr: if posix { 1 } else { 2 }, handler: compile_text_command })
 		},
 		'b' | 't' => Ok(CommandSpec { n_addr: 2, handler: compile_label_command }),
+		// GNU extensions
+		'T' if !posix => Ok(CommandSpec { n_addr: 2, handler: compile_label_command }),
+		'e' if !posix => Ok(CommandSpec { n_addr: 2, handler: compile_execute_command }),
+		'F' if !posix => Ok(CommandSpec { n_addr: 2, handler: compile_empty_command }),
+		'R' if !posix => Ok(CommandSpec { n_addr: 2, handler: compile_read_file_command }),
+		'v' if !posix => Ok(CommandSpec { n_addr: 0, handler: compile_version_command }),
+		'W' if !posix => Ok(CommandSpec { n_addr: 2, handler: compile_write_file_command }),
 		'c' => Ok(CommandSpec { n_addr: 2, handler: compile_text_command }),
 		'd' | 'D' | 'g' | 'G' | 'h' | 'H' | 'n' | 'N' | 'p' | 'P' | 'x' => {
 			Ok(CommandSpec { n_addr: 2, handler: compile_empty_command })
 		},
 		'z' if !posix => Ok(CommandSpec { n_addr: 2, handler: compile_empty_command }),
 		'l' => Ok(CommandSpec { n_addr: 2, handler: compile_number_command }),
-		'q' => {
-			Ok(CommandSpec { n_addr: if posix { 1 } else { 2 }, handler: compile_number_command })
-		},
 		// Q is a GNU extension
-		'Q' => Ok(CommandSpec { n_addr: 1, handler: compile_number_command }),
+		'q' | 'Q' => Ok(CommandSpec { n_addr: 1, handler: compile_number_command }),
 		'r' => {
 			Ok(CommandSpec { n_addr: if posix { 1 } else { 2 }, handler: compile_read_file_command })
 		},
@@ -2286,9 +2429,9 @@ mod tests {
 		let mut cmd = Rc::new(RefCell::new(Command::default()));
 		let n_addr = compile_address_range(&lines, &mut chars, &mut cmd, &ctx()).unwrap();
 
-		assert_eq!(n_addr, 2);
-		assert!(matches!(cmd.borrow().addr1, Some(Address::Line(0))));
-		assert!(matches!(cmd.borrow().addr2, Some(Address::StepMatch(2))));
+		assert_eq!(n_addr, 1);
+		assert!(matches!(cmd.borrow().addr1, Some(Address::Step(0, 2))));
+		assert!(cmd.borrow().addr2.is_none());
 	}
 
 	#[test]
@@ -2727,27 +2870,21 @@ mod tests {
 	}
 
 	#[test]
-	fn test_compile_subst_flag_g_and_number_should_fail() {
+	fn test_compile_subst_flag_g_and_number() {
 		let (lines, mut chars) = make_providers("g3");
 		let mut subst = Substitution::default();
 
-		let err = compile_subst_flags(&lines, &mut chars, &mut subst, false, false, &ShellPaths::default()).unwrap_err();
-		assert!(
-			err.to_string()
-				.contains("multiple 'g' or numeric flags in substitute command")
-		);
+		compile_subst_flags(&lines, &mut chars, &mut subst, false, false, &ShellPaths::default()).unwrap();
+		assert_eq!((subst.occurrence, subst.onwards), (3, true));
 	}
 
 	#[test]
-	fn test_compile_subst_flag_number_and_g_should_fail() {
+	fn test_compile_subst_flag_number_and_g() {
 		let (lines, mut chars) = make_providers("2g");
 		let mut subst = Substitution::default();
 
-		let err = compile_subst_flags(&lines, &mut chars, &mut subst, false, false, &ShellPaths::default()).unwrap_err();
-		assert!(
-			err.to_string()
-				.contains("multiple 'g' or numeric flags in substitute command")
-		);
+		compile_subst_flags(&lines, &mut chars, &mut subst, false, false, &ShellPaths::default()).unwrap();
+		assert_eq!((subst.occurrence, subst.onwards), (2, true));
 	}
 
 	#[test]
@@ -5192,14 +5329,32 @@ pub(crate) fn encode_raw(text: &str) -> std::borrow::Cow<'_, [u8]> {
 
 /// Buffered line reader from any BufRead input.
 pub struct ReadLineCursor {
-	reader: BufReader<Box<dyn Read>>,
-	buffer: Vec<u8>,
+	reader:   BufReader<Box<dyn Read>>,
+	buffer:   Vec<u8>,
+	ends:     LineEnds,
+	/// Whether the last line that ended did so in `\r\n`, taken off it.
+	had_crlf: bool,
+}
+
+/// How lines end.
+#[derive(Clone, Copy, Debug)]
+pub struct LineEnds {
+	/// `\n`, or NUL under `-z`.
+	pub byte: u8,
+	/// Whether a `\r` before the byte is part of the end.
+	pub crlf: bool,
+}
+
+impl Default for LineEnds {
+	fn default() -> Self {
+		Self { byte: b'\n', crlf: false }
+	}
 }
 
 impl ReadLineCursor {
 	/// Construct from anything that implements `Read`.
-	fn new<R: Read + 'static>(r: R) -> Self {
-		Self { reader: BufReader::new(Box::new(r)), buffer: Vec::new() }
+	fn new<R: Read + 'static>(r: R, ends: LineEnds) -> Self {
+		Self { reader: BufReader::new(Box::new(r)), buffer: Vec::new(), ends, had_crlf: false }
 	}
 
 
@@ -5207,13 +5362,17 @@ impl ReadLineCursor {
 	fn get_line(&mut self) -> io::Result<Option<(String, bool)>> {
 		self.buffer.clear();
 		// read_until *includes* the '\n' if present
-		let bytes_read = self.reader.read_until(b'\n', &mut self.buffer)?;
+		let bytes_read = self.reader.read_until(self.ends.byte, &mut self.buffer)?;
 		if bytes_read == 0 {
 			return Ok(None);
 		}
-		let has_newline = self.buffer.ends_with(b"\n");
+		let has_newline = self.buffer.last() == Some(&self.ends.byte);
 		if has_newline {
 			self.buffer.pop();
+			self.had_crlf = self.ends.crlf && self.buffer.last() == Some(&b'\r');
+			if self.had_crlf {
+				self.buffer.pop();
+			}
 		}
 		let line = match String::from_utf8(std::mem::take(&mut self.buffer)) {
 			Ok(line) => line,
@@ -5226,7 +5385,7 @@ impl ReadLineCursor {
 	/// here already: neither waits for input.
 	fn next_is_here(&self) -> bool {
 		let ahead = self.reader.buffer();
-		memchr::memchr(b'\n', ahead).is_some_and(|end| end + 1 < ahead.len())
+		memchr::memchr(self.ends.byte, ahead).is_some_and(|end| end + 1 < ahead.len())
 	}
 
 	/// Return true if the previously returned line was the last one.
@@ -5248,26 +5407,6 @@ impl<'a> IOChunk<'a> {
 	/// Construct an IOChunk from the given content
 	fn from_content(content: IOChunkContent<'a>) -> Self {
 		Self { utf8_verified: Cell::new(false), content }
-	}
-
-	/// Clear the object's contents, converting it into Owned if needed.
-	pub fn clear(&mut self) {
-		self.utf8_verified.set(true);
-		match &mut self.content {
-			IOChunkContent::Owned { content, has_newline, .. } => {
-				content.clear();
-				*has_newline = false;
-			},
-			#[cfg(unix)]
-			_ => {
-				self.content = IOChunkContent::new_owned(String::new(), false);
-			},
-		}
-	}
-
-	/// Return true if the content is empty.
-	pub fn is_empty(&self) -> bool {
-		self.content.len() == 0
 	}
 
 	/// Return true if the content ends with a newline.
@@ -5410,16 +5549,6 @@ impl IOChunkContent<'_> {
 			IOChunkContent::Owned { content, .. } => content,
 		}
 	}
-
-	/// Return the content's length (in bytes or characters).
-	pub fn len(&self) -> usize {
-		match self {
-			#[cfg(unix)]
-			IOChunkContent::SliceInput { content, .. } => content.len(),
-
-			IOChunkContent::Owned { content, .. } => content.len(),
-		}
-	}
 }
 
 // upstream's FastCopy (raw-fd metadata
@@ -5440,8 +5569,11 @@ pub enum LineReader<'a> {
 }
 
 /// Return a LineReader that uses the ReadInput method fot the specified file.
-fn line_reader_read_input(file: impl Read + 'static) -> io::Result<LineReader<'static>> {
-	Ok(LineReader::ReadInput(ReadLineCursor::new(file)))
+fn line_reader_read_input(
+	file: impl Read + 'static,
+	ends: LineEnds,
+) -> io::Result<LineReader<'static>> {
+	Ok(LineReader::ReadInput(ReadLineCursor::new(file, ends)))
 }
 
 /// Return a LineReader that serves all of `file`, read into memory up front.
@@ -5458,11 +5590,11 @@ fn line_reader_slice_input(mut file: impl Read) -> io::Result<LineReader<'static
 impl<'a> LineReader<'a> {
 	/// Open the specified file for line input.
 	// Use "-" to read from the standard input.
-	pub fn open_with_host(path: &PathBuf, host: &mut Host) -> io::Result<Self> {
+	pub fn open_with_host(path: &PathBuf, ends: LineEnds, host: &mut Host) -> io::Result<Self> {
 		if path.as_os_str() == "-" {
 			// read the context stdin.
 			let stdin = host.stdin.file().clone();
-			return Ok(LineReader::ReadInput(ReadLineCursor::new(stdin)));
+			return Ok(LineReader::ReadInput(ReadLineCursor::new(stdin, ends)));
 		}
 
 		// input file operands resolve
@@ -5474,25 +5606,25 @@ impl<'a> LineReader<'a> {
 		// SIGBUS and kills the host. Provider files and non-regular host files
 		// (pipes, process substitution) stream.
 		#[cfg(unix)]
-		if file.native().is_some() && file.metadata().is_ok_and(|meta| meta.is_file()) {
+		if ends.byte == b'\n' && file.native().is_some() && file.metadata().is_ok_and(|meta| meta.is_file()) {
 			return line_reader_slice_input(file);
 		}
 
-		line_reader_read_input(file)
+		line_reader_read_input(file, ends)
 	}
 
 	/// Opens a file directly for unit tests.
 	#[cfg(test)]
 	pub fn open(path: &PathBuf) -> io::Result<Self> {
 		let (mut host, _) = Host::for_test("sed", "", ".");
-		Self::open_with_host(path, &mut host)
+		Self::open_with_host(path, LineEnds::default(), &mut host)
 	}
 
 	/// Open the specified file to read as a stream.
 	#[cfg(test)]
 	pub fn open_stream(path: &PathBuf) -> io::Result<Self> {
 		let file = std::fs::File::open(path)?;
-		line_reader_read_input(file)
+		line_reader_read_input(file, LineEnds::default())
 	}
 
 	/// Return the next line, if available.
@@ -5526,6 +5658,15 @@ impl<'a> LineReader<'a> {
 
 			#[cfg(not(unix))]
 			LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
+		}
+	}
+
+	/// Whether the last line that ended did so in `\r\n`, which is not in its
+	/// text.
+	pub const fn had_crlf(&self) -> bool {
+		match self {
+			LineReader::ReadInput(cursor) => cursor.had_crlf,
+			_ => false,
 		}
 	}
 
@@ -5578,6 +5719,8 @@ pub struct OutputBuffer {
 	out:               BufWriter<Box<dyn OutputWrite + 'static>>, // Where to write
 	line_buffered:     bool, // Flush completed lines for non-file stdout
 	held:              bool, // Completed lines wait for the next flush
+	line_end:          u8,   // `\n`, or NUL under `-z`
+	crlf:              bool, // Lines end in `\r\n`, as the input's do here
 	#[cfg(unix)]
 	max_pending_write: usize,                        /* Max bytes to keep before
 	                                                               * flushing */
@@ -5585,7 +5728,7 @@ pub struct OutputBuffer {
 	slice_chunk:       Option<SliceOutput>, // Chunk to write
 	// True when the last write didn't end with \n; the \n is deferred so
 	// that commands like `p` don't emit a spurious newline under -n.
-	pending_newline:   bool,
+	pub(super) pending_newline: bool,
 	#[cfg(test)]
 	low_level_flushes: usize, // Number of system call flushes
 }
@@ -5606,6 +5749,52 @@ const MAX_PENDING_WRITE_NON_FILE: usize = 64 * 1024;
 const OUTPUT_CAPACITY: usize = 32 * 1024;
 
 impl OutputBuffer {
+	/// How the lines written from now on end.
+	pub fn set_line_end(&mut self, byte: u8, crlf: bool) {
+		self.line_end = byte;
+		self.crlf = crlf;
+	}
+
+	/// What a line of the input ends in.
+	pub const fn line_end(&self) -> &'static [u8] {
+		match (self.crlf, self.line_end) {
+			(true, _) => b"\r\n",
+			(_, 0) => b"\0",
+			_ => b"\n",
+		}
+	}
+
+	fn write_line_end(&mut self) -> io::Result<()> {
+		self.out.write_all(self.line_end())
+	}
+
+	/// The bytes `text` goes out as, the lines within it ending as the
+	/// input's do.
+	pub fn encode<'t>(&self, text: &'t str) -> std::borrow::Cow<'t, [u8]> {
+		let bytes = encode_raw(text);
+		if !self.crlf || !bytes.contains(&b'\n') {
+			return bytes;
+		}
+		let mut out = Vec::with_capacity(bytes.len() + 8);
+		for &byte in bytes.iter() {
+			if byte == b'\n' && out.last() != Some(&b'\r') {
+				out.push(b'\r');
+			}
+			out.push(byte);
+		}
+		std::borrow::Cow::Owned(out)
+	}
+
+	/// Writes a line that is sed's own, not the input's (`=`, `l`): it ends in
+	/// `\n` (NUL under `-z`), but for one that goes into the file being edited.
+	pub fn write_own(&mut self, line: String, in_place: bool) -> io::Result<()> {
+		let crlf = self.crlf;
+		self.crlf = crlf && in_place;
+		let result = self.write_line_of(line, true);
+		self.crlf = crlf;
+		result
+	}
+
 	/// While `held`, completed lines of a line-buffered output gather: for as
 	/// long as sed has input at hand to go on with. Whoever reads the output
 	/// sees it as soon as sed has to wait, without a write per line.
@@ -5621,6 +5810,8 @@ impl OutputBuffer {
 			out: BufWriter::with_capacity(OUTPUT_CAPACITY, w),
 			line_buffered,
 			held: false,
+			line_end: b'\n',
+			crlf: false,
 			pending_newline: false,
 			#[cfg(test)]
 			low_level_flushes: 0,
@@ -5633,6 +5824,8 @@ impl OutputBuffer {
 			out: BufWriter::with_capacity(OUTPUT_CAPACITY, w),
 			line_buffered,
 			held: false,
+			line_end: b'\n',
+			crlf: false,
 			max_pending_write: if line_buffered {
 				MAX_PENDING_WRITE_NON_FILE
 			} else {
@@ -5648,6 +5841,14 @@ impl OutputBuffer {
 	/// Schedule the specified String or &str for eventual output
 	pub fn write_str<S: Into<String>>(&mut self, s: S) -> io::Result<()> {
 		let mut s = s.into();
+		// Under `-z` text of the script keeps its own newline.
+		if self.line_end != b'\n' {
+			self.flush_pending_newline()?;
+			#[cfg(unix)]
+			self.flush_slice(WriteRange::Complete)?;
+			self.out.write_all(&encode_raw(&s))?;
+			return self.flush_completed_line();
+		}
 		let has_newline = s.ends_with('\n');
 		if has_newline {
 			s.truncate(s.len() - 1);
@@ -5655,8 +5856,14 @@ impl OutputBuffer {
 		self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(s, has_newline)))
 	}
 
+	/// Writes a line of the input, with its end if it had one.
+	pub fn write_line_of(&mut self, line: String, has_newline: bool) -> io::Result<()> {
+		self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(line, has_newline)))
+	}
+
 	/// Copy the specified file, opened through `fs`, to the output.
 	pub fn copy_file(&mut self, fs: &BlockingFs, path: &Path) -> io::Result<()> {
+		self.flush_pending_newline()?;
 		// Flush snapshot writes, if any.
 		#[cfg(unix)]
 		{
@@ -5726,13 +5933,9 @@ enum WriteRange {
 impl OutputBuffer {
 	/// Schedule the specified output chunk for eventual output
 	pub fn write_chunk(&mut self, new_chunk: &IOChunk) -> io::Result<()> {
-		if new_chunk.is_empty() && !new_chunk.is_newline_terminated() {
-			return Ok(());
-		}
-
 		if self.pending_newline {
 			self.flush_slice(WriteRange::Complete)?;
-			self.out.write_all(b"\n")?;
+			self.write_line_end()?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -5777,9 +5980,10 @@ impl OutputBuffer {
 
 			IOChunkContent::Owned { content, has_newline, .. } => {
 				self.flush_slice(WriteRange::Complete)?;
-				self.out.write_all(&encode_raw(content))?;
+				let bytes = self.encode(content);
+				self.out.write_all(&bytes)?;
 				if *has_newline {
-					self.out.write_all(b"\n")?;
+					self.write_line_end()?;
 				}
 				self.pending_newline = !has_newline;
 			},
@@ -5819,7 +6023,7 @@ impl OutputBuffer {
 	pub fn flush_pending_newline(&mut self) -> io::Result<()> {
 		if self.pending_newline {
 			self.flush_slice(WriteRange::Complete)?;
-			self.out.write_all(b"\n")?;
+			self.write_line_end()?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -5837,21 +6041,18 @@ impl OutputBuffer {
 impl OutputBuffer {
 	/// Schedule the specified output chunk for eventual output
 	pub fn write_chunk(&mut self, chunk: &IOChunk) -> io::Result<()> {
-		if chunk.is_empty() && !chunk.is_newline_terminated() {
-			return Ok(());
-		}
-
 		if self.pending_newline {
-			self.out.write_all(b"\n")?;
+			self.write_line_end()?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
 
 		match &chunk.content {
 			IOChunkContent::Owned { content, has_newline, .. } => {
-				self.out.write_all(&encode_raw(content))?;
+				let bytes = self.encode(content);
+				self.out.write_all(&bytes)?;
 				if *has_newline {
-					self.out.write_all(b"\n")?;
+					self.write_line_end()?;
 				}
 				self.pending_newline = !has_newline;
 				if *has_newline {
@@ -5865,7 +6066,7 @@ impl OutputBuffer {
 	/// Write a deferred newline if the last output didn't end with one.
 	pub fn flush_pending_newline(&mut self) -> io::Result<()> {
 		if self.pending_newline {
-			self.out.write_all(b"\n")?;
+			self.write_line_end()?;
 			self.pending_newline = false;
 			self.flush_completed_line()?;
 		}
@@ -6291,19 +6492,17 @@ mod tests {
 		Ok(())
 	}
 
-	// is_newline_terminated, is_empty
+	// is_newline_terminated
 	#[test]
 	fn test_owned_newline_terminated_non_empty() {
 		let chunk = IOChunk::from_content(IOChunkContent::new_owned("line".to_string(), true));
 		assert!(chunk.is_newline_terminated());
-		assert!(!chunk.is_empty());
 	}
 
 	#[test]
 	fn test_owned_newline_terminated_empty() {
 		let chunk = IOChunk::from_content(IOChunkContent::new_owned(String::new(), true));
 		assert!(chunk.is_newline_terminated());
-		assert!(chunk.is_empty());
 	}
 
 	#[test]
@@ -6474,6 +6673,8 @@ mod tests {
 			out: BufWriter::new(Box::new(file.try_clone().unwrap())),
 			line_buffered: false,
 			held: false,
+			line_end: b'\n',
+			crlf: false,
 			#[cfg(unix)]
 			max_pending_write: 8,
 			#[cfg(unix)]
@@ -6666,10 +6867,8 @@ use fancy_regex::{
 	CaptureMatches as FancyCaptureMatches, Captures as FancyCaptures, Regex as FancyRegex,
 };
 use memchr::memmem;
-use regex::{
-	Regex as RustRegex,
-	bytes::{CaptureMatches as ByteCaptureMatches, Captures as ByteCaptures, Regex as ByteRegex},
-};
+use regex::Regex as RustRegex;
+use crate::posix_re::{PosixRegex, Span};
 use crate::sed::error_handling::{SedError, SedResult};
 
 use crate::sed::fast_io::IOChunk;
@@ -6705,7 +6904,7 @@ static NEEDS_RE: LazyLock<RustRegex> = LazyLock::new(|| {
                                  # BOL but they should error there,
                                  # not use them as literals.
              | \\[WwDdSsPp]      # Unicode classes
-             | \\[AzBb]          # Empty matches
+             | \\[AzBb<>]        # Empty matches
              | \\[0-9]           # Back-references
            )
         ",
@@ -6849,7 +7048,7 @@ pub fn remove_escapes(pattern: &str) -> String {
 /// A regular expression that can be implemented in diverse efficient ways
 pub enum Regex {
 	Literal(LiteralMatcher), // Fastest: literal bytes
-	Byte(ByteRegex),         // Slower: byte-based RE
+	Byte(std::rc::Rc<PosixRegex>), // Slower: byte-based RE
 	Fancy(FancyRegex),       // Slowest: RE supporting UTF-8 and back-references
 }
 
@@ -6882,7 +7081,7 @@ impl Regex {
 		if NEEDS_FANCY_RE.is_match(pattern) {
 			Ok(Self::Fancy(FancyRegex::new(&ensure_dotall(pattern))?))
 		} else if NEEDS_RE.is_match(pattern) {
-			Ok(Self::Byte(ByteRegex::new(&ensure_dotall(pattern))?))
+			Ok(Self::Byte(std::rc::Rc::new(PosixRegex::new(&ensure_dotall(pattern))?)))
 		} else {
 			Ok(Self::Literal(LiteralMatcher::new(&remove_escapes(pattern))))
 		}
@@ -6912,7 +7111,12 @@ impl Regex {
 				)))
 			},
 
-			Regex::Byte(re) => Ok(CaptureMatches::Byte(re.captures_iter(chunk.as_bytes()))),
+			Regex::Byte(re) => {
+				let hay = chunk.as_bytes();
+				Ok(CaptureMatches::Byte(Box::new(
+					re.captures_iter(hay).map(move |groups| Captures::Byte(hay, groups)),
+				)))
+			},
 
 			Regex::Fancy(re) => {
 				let text = chunk.as_str()?;
@@ -6943,7 +7147,7 @@ impl Regex {
 
 			Regex::Byte(re) => {
 				let bytes = chunk.as_bytes();
-				Ok(re.captures(bytes).map(Captures::Byte))
+				Ok(re.captures_at(bytes, 0).map(|groups| Captures::Byte(bytes, groups)))
 			},
 
 			Regex::Fancy(re) => {
@@ -6970,11 +7174,11 @@ impl Regex {
 
 			Regex::Byte(re) => {
 				let haystack = chunk.as_bytes();
-				if let Some(m) = re.find(haystack) {
+				if let Some((start, end)) = re.find_at(haystack, 0) {
 					// Attempt UTF-8 decode for the match region only
-					let text = std::str::from_utf8(&haystack[m.start()..m.end()])
+					let text = std::str::from_utf8(&haystack[start..end])
 						.map_err(|e| SedError::new(2, e.to_string()))?;
-					Ok(Some(Match { start: m.start(), end: m.end(), text }))
+					Ok(Some(Match { start, end, text }))
 				} else {
 					Ok(None)
 				}
@@ -6997,7 +7201,7 @@ impl Regex {
 /// Unified enum for holding either byte or fancy capture iterators.
 pub enum CaptureMatches<'t> {
 	Literal(Box<dyn Iterator<Item = SedResult<Captures<'t>>> + 't>),
-	Byte(ByteCaptureMatches<'t, 't>),
+	Byte(Box<dyn Iterator<Item = Captures<'t>> + 't>),
 	Fancy(FancyCaptureMatches<'t, 't>),
 }
 
@@ -7007,7 +7211,7 @@ impl<'t> Iterator for CaptureMatches<'t> {
 	fn next(&mut self) -> Option<Self::Item> {
 		match self {
 			CaptureMatches::Literal(iter) => iter.next(),
-			CaptureMatches::Byte(iter) => iter.next().map(|caps| Ok(Captures::Byte(caps))),
+			CaptureMatches::Byte(iter) => iter.next().map(Ok),
 			CaptureMatches::Fancy(iter) => match iter.next() {
 				Some(Ok(caps)) => Some(Ok(Captures::Fancy(caps))),
 				Some(Err(e)) => {
@@ -7045,7 +7249,7 @@ impl<'t> Match<'t> {
 /// Provide interface compatible with Regex::Captures.
 pub enum Captures<'t> {
 	Literal(Match<'t>), // only group 0
-	Byte(ByteCaptures<'t>),
+	Byte(&'t [u8], Vec<Option<Span>>),
 	Fancy(FancyCaptures<'t>),
 }
 
@@ -7056,14 +7260,14 @@ impl<'t> Captures<'t> {
 	pub fn get(&self, i: usize) -> SedResult<Option<Match<'t>>> {
 		match self {
 			Captures::Literal(m) => Ok(if i == 0 { Some(m.clone()) } else { None }),
-			Captures::Byte(caps) => match caps.get(i) {
-				Some(m) => Ok(Some(Match {
-					start: m.start(),
-					end:   m.end(),
-					text:  std::str::from_utf8(m.as_bytes())
+			Captures::Byte(hay, groups) => match groups.get(i) {
+				Some(&Some((start, end))) => Ok(Some(Match {
+					start,
+					end,
+					text: std::str::from_utf8(&hay[start..end])
 						.map_err(|e| SedError::new(1, e.to_string()))?,
 				})),
-				None => Ok(None),
+				_ => Ok(None),
 			},
 			Captures::Fancy(caps) => match caps.get(i) {
 				Some(m) => Ok(Some(Match { start: m.start(), end: m.end(), text: m.as_str() })),
@@ -7076,7 +7280,7 @@ impl<'t> Captures<'t> {
 	pub fn len(&self) -> usize {
 		match self {
 			Captures::Literal(_) => 1,
-			Captures::Byte(caps) => caps.len(),
+			Captures::Byte(_, groups) => groups.len(),
 			Captures::Fancy(caps) => caps.len(),
 		}
 	}
@@ -7131,6 +7335,7 @@ mod tests {
 			r"\S",      // Class shorthand
 			r"\1",      // Backreference
 			r"a\Pb",    // Unicode property
+			r"a\>",     // End of a word
 		];
 
 		for pat in &should_match {
@@ -7476,7 +7681,6 @@ impl InPlace {
 	/// to the context settings.
 	fn begin_resolved(&mut self, file_name: &Path) -> SedResult<&mut OutputBuffer> {
 		if !self.in_place {
-			self.output = stdout_output(&self.stdout, self.stdout_is_file);
 			return Ok(&mut self.output);
 		}
 
@@ -7772,6 +7976,8 @@ pub struct NamedWriter {
 	pub path: PathBuf,
 	target:   Target,
 	location: ScriptLocation,
+	/// The last line written had no newline: it gets one if another follows.
+	pending_newline: bool,
 }
 
 impl NamedWriter {
@@ -7784,6 +7990,13 @@ impl NamedWriter {
 		paths: &ShellPaths,
 		location: ScriptLocation,
 	) -> SedResult<Rc<RefCell<Self>>> {
+		// Commands that name one file write to it in turn.
+		let open = FLUSH_LIST.with(|list| {
+			list.borrow().iter().find(|writer| writer.borrow().path == path).cloned()
+		});
+		if let Some(writer) = open {
+			return Ok(writer);
+		}
 		let target = match DescriptorPath::parse(&path) {
 			Some(DescriptorPath::Fd(STDOUT_FD)) => Target::Stdout,
 			Some(DescriptorPath::Fd(STDERR_FD)) => Target::Stderr,
@@ -7802,28 +8015,42 @@ impl NamedWriter {
 			},
 		};
 
-		let writer = Rc::new(RefCell::new(NamedWriter { path, target, location }));
+		let writer = Rc::new(RefCell::new(NamedWriter { path, target, location, pending_newline: false }));
 
 		FLUSH_LIST.with(|list| list.borrow_mut().push(Rc::clone(&writer)));
 		Ok(writer)
 	}
 
-	/// Write a line to the file with a newline, returning descriptive errors.
+	/// Write a line to the file, with its end if it had one, returning
+	/// descriptive errors.
 	///
 	/// `output` is sed's current output: stdout, or the temporary file under
 	/// `-i`, in which case `/dev/stdout` still means the real stdout.
 	pub fn write_line(
 		&mut self,
 		line: &str,
+		has_newline: bool,
 		output: &mut OutputBuffer,
 		in_place: bool,
 		host: &mut Host,
 	) -> SedResult<()> {
+		let mut bytes = Vec::with_capacity(line.len() + 2);
+		if self.pending_newline {
+			bytes.extend_from_slice(output.line_end());
+		}
+		bytes.extend_from_slice(&output.encode(line));
+		if has_newline {
+			bytes.extend_from_slice(output.line_end());
+		}
+		self.pending_newline = !has_newline;
 		let result = match &mut self.target {
-			Target::File(writer) => writeln!(writer, "{line}"),
-			Target::Stdout if in_place => writeln!(host.stdout, "{line}"),
-			Target::Stdout => output.write_str(format!("{line}\n")),
-			Target::Stderr => writeln!(host.stderr, "{line}"),
+			Target::File(writer) => writer.write_all(&bytes),
+			Target::Stdout if in_place => host.stdout.write_all(&bytes),
+			Target::Stdout => {
+				self.pending_newline = false; // `output` keeps track of it
+				output.write_line_of(line.to_owned(), has_newline)
+			},
+			Target::Stderr => host.stderr.write_all(&bytes),
 			Target::Closed => Err(std::io::Error::other("file already closed")),
 		};
 		result.map_err(|e| {
@@ -7886,20 +8113,21 @@ pub mod processor {
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use std::{borrow::Cow, cell::RefCell, io, path::PathBuf, process::Command as ProcessCommand, rc::Rc};
+use std::{cell::RefCell, io::{self, BufRead as _, BufReader, Read as _, Write as _}, path::PathBuf, rc::Rc};
 
 use pi_vfs::BlockingFs;
 use uucore::display::Quotable;
 
 use crate::host::Host;
-use crate::sed::error_handling::{IoContext, SedResult};
+use crate::sed::error_handling::SedResult;
 
 use crate::sed::{
 	command::{
-		Address, AppendElement, Command, CommandData, InputAction, ProcessingContext, Transliteration,
+		Address, AppendElement, Command, CommandData, InputAction, ProcessingContext, RangeState,
+		Transliteration,
 	},
 	error_handling::{ScriptLocation, input_runtime_error},
-	fast_io::{IOChunk, LineReader, OutputBuffer},
+	fast_io::{IOChunk, LineEnds, LineReader, OutputBuffer, decode_raw, encode_raw},
 	fast_regex::Regex,
 	in_place::InPlace,
 	named_writer,
@@ -7935,6 +8163,11 @@ fn match_address(
 
 		Address::Line(lineno) => Ok(context.line_number == *lineno),
 
+		Address::Step(first, step) => Ok(context
+			.line_number
+			.checked_sub(*first)
+			.is_some_and(|past| past.is_multiple_of(*step))),
+
 		// Recognize "$" as the last line of last file. This is consistent
 		// with the original 7th Research Edition implementation:
 		// https://github.com/dspinellis/unix-history-repo/blob/Research-V7/usr/src/cmd/sed/sed1.c#L665
@@ -7944,6 +8177,22 @@ fn match_address(
 		Address::Last => Ok(reader.last_line()? && (context.last_file || context.separate)),
 
 		_ => panic!("invalid address type in match_address"),
+	}
+}
+
+/// The last line of a range that began at `start`, if its second address tells.
+fn range_end(addr2: &Address, start: usize) -> Option<usize> {
+	match addr2 {
+		Address::Line(n) => Some(*n),
+		Address::RelLine(n) => Some(start.saturating_add(*n)),
+		// The first of the lines, from this one on.
+		Address::Step(first, step) => {
+			Some(first.saturating_add(start.saturating_sub(*first).next_multiple_of(*step)))
+		},
+		Address::StepEnd(0) => Some(start),
+		// The next multiple: a line that is one itself does not end it.
+		Address::StepEnd(step) => Some((start / step + 1).saturating_mul(*step)),
+		_ => None,
 	}
 }
 
@@ -7962,57 +8211,46 @@ fn applies(
 		Ok(true)
 	} else if let Some(addr2) = &command.addr2 {
 		// Two addresses
-		if let Some(start) = command.start_line {
+		if let RangeState::Active(start) = command.range {
 			// Range is already latched active.
-			match addr2 {
-				Address::RelLine(n) => {
-					if linenum - start > *n {
-						command.start_line = None;
-						Ok(false)
-					} else {
-						Ok(true)
-					}
-				},
-				Address::Line(n) => {
-					// Special case: already ended
-					if linenum > *n {
-						command.start_line = None;
-						Ok(false)
-					} else {
-						Ok(true)
-					}
-				},
-				Address::StepMatch(step) => Ok((linenum - start).is_multiple_of(*step)),
-				Address::StepEnd(step) => {
-					// Inclusive end on multiple of step
-					if linenum.is_multiple_of(*step) {
-						command.start_line = None;
-					}
-					Ok(true)
-				},
-				_ => {
-					if match_address(addr2, reader, pattern, context, &command.location)? {
-						command.start_line = None;
-						context.last_address = true;
-					}
-					Ok(true)
-				},
+			if let Some(end) = range_end(addr2, start) {
+				if linenum >= end {
+					command.range = RangeState::Over;
+				}
+				// `n` and `N` may have read past the end, which only a line
+				// number tells.
+				Ok(linenum <= end || !matches!(addr2, Address::Line(_)))
+			} else {
+				if match_address(addr2, reader, pattern, context, &command.location)? {
+					command.range = RangeState::Over;
+				}
+				Ok(true)
 			}
 		} else if let Some(addr1) = &command.addr1 {
 			// See if latch must start.
-			if match_address(addr1, reader, pattern, context, &command.location)? {
-				match addr2 {
-					Address::Line(n) if linenum >= *n => {
-						context.last_address = true;
+			let starts = match addr1 {
+				// `n` and `N` may have read past the start.
+				Address::Line(first) => command.range == RangeState::Idle && linenum >= *first,
+				_ => match_address(addr1, reader, pattern, context, &command.location)?,
+			};
+			if starts {
+				let end = match addr2 {
+					Address::Last if match_address(addr2, reader, pattern, context, &command.location)? => {
+						Some(linenum)
 					},
-					Address::RelLine(n) if *n == 0 => {
-						context.last_address = true;
-					},
-					_ => {
-						command.start_line = Some(linenum);
-					},
-				}
-				Ok(true)
+					_ => range_end(addr2, linenum),
+				};
+				// A range that ends here or before is of one line.
+				command.range = if end.is_none_or(|end| end > linenum) {
+					RangeState::Active(linenum)
+				} else {
+					RangeState::Over
+				};
+				// Of a range skipped as a whole there is no line.
+				Ok(match (addr1, end) {
+					(Address::Line(first), Some(end)) => linenum == *first || linenum <= end,
+					_ => true,
+				})
 			} else {
 				Ok(false)
 			}
@@ -8032,6 +8270,12 @@ fn applies(
 	} else {
 		result
 	}
+}
+
+/// Writes the text of `i` or `c`, whose last line ends as the input's do.
+fn write_text(output: &mut OutputBuffer, text: &str) -> std::io::Result<()> {
+	let line = text.strip_suffix('\n');
+	output.write_line_of(line.unwrap_or(text).to_owned(), line.is_some())
 }
 
 /// Write the specified chunk to the output for a given processing context.
@@ -8072,30 +8316,40 @@ fn re_or_saved_re<'a>(
 	}
 }
 
-#[cfg(unix)]
-fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
-	let mut c = ProcessCommand::new("sh");
-	c.arg("-c").arg(cmd);
-	// `output()` captures the child's stdio instead of inheriting the TUI's.
-	c.current_dir(host.native_cwd()?);
-	c.env_clear().envs(host.env());
-	Ok(c)
+/// What the command line `source` prints, run by the invoking shell.
+#[cfg(any(unix, windows))]
+fn command_output(source: &str, host: &mut Host) -> io::Result<Vec<u8>> {
+	let (mut reader, running) = host.spawn_reading(source.as_ref())?;
+	let mut printed = Vec::new();
+	reader.read_to_end(&mut printed)?;
+	running.wait()?;
+	Ok(printed)
 }
 
-#[cfg(windows)]
-fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
-	let mut c = ProcessCommand::new("cmd.exe");
-	c.arg("/C").arg(cmd);
-	c.current_dir(host.native_cwd()?);
-	c.env_clear().envs(host.env());
-	crate::host::no_console_window(&mut c);
-	Ok(c)
-}
-
-// Fallback if the target OS is neither Windows nor UNIX-like
 #[cfg(not(any(unix, windows)))]
-fn shell_command(_cmd: &str, _host: &Host) -> io::Result<ProcessCommand> {
-	Err(pi_vfs::unsupported("the 'e' substitute flag requires a platform shell"))
+fn command_output(_source: &str, _host: &mut Host) -> io::Result<Vec<u8>> {
+	Err(pi_vfs::unsupported("commands are not supported on this platform"))
+}
+
+/// Replaces the pattern space by what it prints as a command line.
+fn execute(
+	pattern: &mut IOChunk,
+	location: &ScriptLocation,
+	context: &ProcessingContext,
+	host: &mut Host,
+) -> SedResult<()> {
+	let source = pattern.as_str()?.to_string();
+	let mut printed = match command_output(&source, host) {
+		Ok(printed) => printed,
+		Err(e) => {
+			return input_runtime_error(location, context, format!("failed to execute shell command: {e}"));
+		},
+	};
+	if printed.pop_if(|byte| *byte == b'\n').is_some() {
+		printed.pop_if(|byte| *byte == b'\r');
+	}
+	pattern.set_to_string(decode_raw(&printed), pattern.is_newline_terminated());
+	Ok(())
 }
 
 /// Perform the specified RE replacement in the provided pattern space.
@@ -8177,7 +8431,10 @@ fn substitute(
 					}
 					result.push_str(&text.unwrap()[last_end..m.start()]);
 
-					if sub.occurrence == 0 || count == sub.occurrence {
+					if sub.occurrence == 0
+					|| count == sub.occurrence
+					|| (sub.onwards && count > sub.occurrence)
+				{
 						let replacement = sub.replacement.apply_captures(command, &caps)?;
 						result.push_str(&replacement);
 						replaced = true;
@@ -8190,7 +8447,7 @@ fn substitute(
 
 					// Early exit if only a specific occurrence,
 					// (likely 1) needed replacing.
-					if count == sub.occurrence {
+					if count == sub.occurrence && !sub.onwards {
 						break 'captures Ok(());
 					}
 				}
@@ -8212,24 +8469,7 @@ fn substitute(
 
 		// Execute the pattern space as a shell command if the 'e' flag is set
 		if sub.execute {
-			let cmd_str = pattern.as_str()?.to_string();
-			let output_bytes = shell_command(&cmd_str, host).and_then(|mut command| command.output()).map_err(|e| {
-				input_runtime_error::<()>(
-					&command.location,
-					context,
-					format!("failed to execute shell command: {e}"),
-				)
-				.unwrap_err()
-			})?;
-			let mut shell_out = String::from_utf8_lossy_owned(output_bytes.stdout);
-			if shell_out.ends_with("\r\n") {
-				// On windows, both return carriage and newline characters are used
-				shell_out.truncate(shell_out.len() - 2);
-			} else if shell_out.ends_with('\n') {
-				// Strip the trailing newline, as GNU sed does
-				shell_out.pop();
-			}
-			pattern.set_to_string(shell_out, pattern.is_newline_terminated());
+			execute(pattern, &command.location, context, host)?;
 		}
 
 		if sub.print_flag {
@@ -8238,7 +8478,8 @@ fn substitute(
 
 		// Write to file if needed.
 		if let Some(writer) = &sub.write_file {
-			writer.borrow_mut().write_line(pattern.as_str()?, output, context.in_place, host)?;
+			let has_newline = pattern.is_newline_terminated();
+					writer.borrow_mut().write_line(pattern.as_str()?, has_newline, output, context.in_place, host)?;
 		}
 		context.substitution_made = true;
 	}
@@ -8279,65 +8520,52 @@ fn flush_appends(output: &mut OutputBuffer, context: &mut ProcessingContext) -> 
 			AppendElement::Path(path) => {
 				output.copy_file(context.paths.fs(), path)?;
 			},
+			AppendElement::Line(line, has_newline) => {
+				output.write_line_of(line.clone(), *has_newline)?;
+				// Like a file's text, it is written as it is.
+				output.pending_newline = false;
+			},
 		}
 	}
 	context.append_elements.clear();
 	Ok(())
 }
 
-/// List the passed pattern space in unambiguous form.
-fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResult<()> {
-	// Special case for an empty pattern space
-	if line.is_empty() {
-		if line.is_newline_terminated() {
-			output.write_str("$\n")?;
-		}
-		return Ok(());
-	}
-
-	let line = line.as_str()?;
-	let mut buff = String::new();
-	let mut line_width = 0;
-
-	for ch in line.chars() {
-		if ch == '\n' {
-			buff.push_str("$\n");
-			output.write_str(&buff)?;
-			line_width = 0;
-			continue;
-		}
-
-		let mut char_buff = [0u8; 1];
-		let out_str: Cow<str> = match ch {
-			'\x07' => Cow::Borrowed(r"\a"),
-			'\x08' => Cow::Borrowed(r"\b"),
-			'\x0b' => Cow::Borrowed(r"\v"),
-			'\x0c' => Cow::Borrowed(r"\f"),
-			'\\' => Cow::Borrowed(r"\\"),
-			'\r' => Cow::Borrowed(r"\r"),
-			'\t' => Cow::Borrowed(r"\t"),
-			c if c.is_ascii_control() => Cow::Owned(format!("\\{:03o}", ch as u8)),
-			c if c == ' ' || c.is_ascii_graphic() => Cow::Borrowed(ch.encode_utf8(&mut char_buff)),
-			c if (c as u32) <= 0xffff => Cow::Owned(format!("\\u{:04X}", c as u32)),
-			_ => Cow::Owned(format!("\\U{:08X}", ch as u32)),
+/// List the passed pattern space in unambiguous form, folded to `max_width`
+/// columns unless that is 0.
+fn list(
+	output: &mut OutputBuffer,
+	line: &IOChunk,
+	max_width: usize,
+	line_end: char,
+	in_place: bool,
+) -> SedResult<()> {
+	let mut listed = String::new();
+	let mut width = 0;
+	for &byte in encode_raw(line.as_str()?).iter() {
+		let shown = match byte {
+			b'\x07' => r"\a".to_owned(),
+			b'\x08' => r"\b".to_owned(),
+			b'\x0b' => r"\v".to_owned(),
+			b'\x0c' => r"\f".to_owned(),
+			b'\\' => r"\\".to_owned(),
+			b'\n' => r"\n".to_owned(),
+			b'\r' => r"\r".to_owned(),
+			b'\t' => r"\t".to_owned(),
+			b' '..=b'~' => char::from(byte).to_string(),
+			_ => format!("\\{byte:03o}"),
 		};
-
-		// See if folding is required before adding out_str and terminator.
-		let out_len = out_str.len();
-		if line_width + out_len + 1 > max_width {
-			buff.push_str("\\\n");
-			output.write_str(&buff)?;
-			line_width = 0;
-			buff.clear();
+		// Leave room for the `\` of a fold.
+		if max_width > 0 && width + shown.len() + 1 > max_width {
+			listed.push('\\');
+			listed.push(line_end);
+			width = 0;
 		}
-		buff.push_str(out_str.as_ref());
-		line_width += out_len;
+		width += shown.len();
+		listed.push_str(&shown);
 	}
-
-	if !buff.is_empty() {
-		buff.push_str("$\n");
-		output.write_str(buff)?;
-	}
+	listed.push('$');
+	output.write_own(listed, in_place)?;
 	Ok(())
 }
 
@@ -8386,6 +8614,7 @@ fn process_file(
 		let Some(mut pattern) = reader.get_line()? else {
 			break;
 		};
+		output.set_line_end(if context.null_data { 0 } else { b'\n' }, reader.had_crlf());
 		// snapshot-backed input never
 		// touches the (cancel-aware) stdin reader, so poll the host cancel
 		// flag here to keep long file runs abortable.
@@ -8397,19 +8626,20 @@ fn process_file(
 		// Set the script command from which to start.
 		let mut current: Option<Rc<RefCell<Command>>> =
 			if let Some(action) = context.input_action.take() {
-				// Continue processing the `N` command.
-				let current_line = pattern.as_str()?;
-				let mut combined_lines = action.prepend;
-				combined_lines.push('\n');
-				combined_lines.push_str(current_line);
-
-				pattern.set_to_string(combined_lines, pattern.is_newline_terminated());
+				// Go on after the `N` or `n` that asked for this line.
+				if let Some(mut combined_lines) = action.prepend {
+					combined_lines.push(context.line_end());
+					combined_lines.push_str(pattern.as_str()?);
+					pattern.set_to_string(combined_lines, pattern.is_newline_terminated());
+				}
 				action.next_command
 			} else {
 				// Start from the script top.
 				commands.clone()
 			};
 
+		// Whether `d`, `D` or `c` ended the cycle: there is nothing to print then.
+		let mut deleted = false;
 		// Loop over script commands.
 		while let Some(command_rc) = current.take() {
 			let mut command = command_rc.borrow_mut();
@@ -8451,28 +8681,28 @@ fn process_file(
 				'c' => {
 					// At range end replace pattern space with text and
 					// start the next cycle.
-					pattern.clear();
-					if command.addr2.is_none() || context.last_address || reader.last_line()? {
-						let text = extract_variant!(command, Text);
-						output.write_str(text.as_ref())?;
+					deleted = true;
+					if !matches!(command.range, RangeState::Active(_)) {
+						write_text(output, extract_variant!(command, Text).as_ref())?;
 					}
 					break;
 				},
 				'd' => {
 					// Delete the pattern space and start the next cycle.
-					pattern.clear();
+					deleted = true;
 					break;
 				},
 				'D' => {
 					// Delete up to \n and start a new cycle without new input.
-					if let Some(pos) = pattern.as_str()?.find('\n') {
+					if let Some(pos) = pattern.as_str()?.find(context.line_end()) {
 						let (s, _) = pattern.fields_mut()?;
 						s.drain(..=pos);
+						flush_appends(output, context)?;
 						current.clone_from(&commands);
 						continue;
 					}
 					// Same as d
-					pattern.clear();
+					deleted = true;
 					break;
 				},
 				'g' => {
@@ -8482,7 +8712,7 @@ fn process_file(
 				'G' => {
 					// Append to pattern \n followed by hold space contents.
 					let (pat_content, pat_has_newline) = pattern.fields_mut()?;
-					pat_content.push('\n');
+					pat_content.push(context.line_end());
 					pat_content.push_str(&context.hold.content);
 					*pat_has_newline = context.hold.has_newline;
 				},
@@ -8496,20 +8726,35 @@ fn process_file(
 				},
 				'H' => {
 					// Append to hold \n followed by pattern space contents.
-					context.hold.content.push('\n');
+					context.hold.content.push(context.line_end());
 					context.hold.content.push_str(pattern.as_str()?);
 					context.hold.has_newline = pattern.is_newline_terminated();
 				},
 				'i' => {
 					// Write text to standard output.
-					let text = extract_variant!(command, Text);
-					output.write_str(text.as_ref())?;
+					write_text(output, extract_variant!(command, Text).as_ref())?;
 				},
 				'l' => {
 					let width = *extract_variant!(command, Number);
-					list(output, &pattern, width)?;
+					list(output, &pattern, width, context.line_end(), context.in_place)?;
 				},
 				'n' => {
+					// Write the pattern space and go on with the next line
+					// in its place; the script ends here when there is none.
+					if !context.quiet {
+						write_chunk(output, context, &pattern)?;
+					}
+					flush_appends(output, context)?;
+					context.input_action = Some(InputAction {
+						next_command: command.next.clone(),
+						prepend:      None,
+						has_newline:  true,
+					});
+					continue 'lines;
+				},
+				// Without a next line the cycle ends here; POSIX has it print nothing.
+				'N' if reader.last_line()? && (context.last_file || context.separate) => {
+					deleted = context.posix;
 					break;
 				},
 				'N' => {
@@ -8520,9 +8765,11 @@ fn process_file(
 					// to perform when the next line is read. This cycle's
 					// `pattern` is discarded, so move its buffer instead of
 					// copying the accumulated pattern space each time.
+					let has_newline = pattern.is_newline_terminated();
 					context.input_action = Some(InputAction {
 						next_command: command.next.clone(),
-						prepend:      std::mem::take(pattern.fields_mut()?.0),
+						prepend: Some(std::mem::take(pattern.fields_mut()?.0)),
+						has_newline,
 					});
 					continue 'lines;
 				},
@@ -8531,23 +8778,30 @@ fn process_file(
 				},
 				'P' => {
 					let line = pattern.as_str()?;
-					if let Some(pos) = line.find('\n') {
-						output.write_str(&line[..=pos])?;
+					if let Some(pos) = line.find(context.line_end()) {
+						output.write_line_of(line[..pos].to_owned(), true)?;
 					} else {
 						write_chunk(output, context, &pattern)?;
 					}
 				},
 				'q' => {
 					// Quit after printing the pattern space.
-					host.fail(*extract_variant!(command, Number) as i32);
+					// That a file could not be read counts for more.
+					if host.exit_code() == 0 {
+						host.fail(*extract_variant!(command, Number) as i32);
+					}
 					context.stop_processing = true;
 					break;
 				},
 				'Q' => {
 					// Quit immediatelly.
-					host.fail(*extract_variant!(command, Number) as i32);
+					// That a file could not be read counts for more.
+					if host.exit_code() == 0 {
+						host.fail(*extract_variant!(command, Number) as i32);
+					}
 					context.stop_processing = true;
 					context.quiet = true;
+					context.append_elements.clear();
 					break;
 				},
 				'r' => {
@@ -8560,10 +8814,13 @@ fn process_file(
 				's' => {
 					substitute(&mut pattern, &command, context, output, host)?;
 				},
-				't' if !context.substitution_made => { /* Do nothing. */ },
-				't' => {
+				't' | 'T' if context.substitution_made == (command.code == 'T') => {
+					context.substitution_made = false;
+				},
+				't' | 'T' => {
 					// Branch to the specified label or end if none is given
-					// if a substitution was made since last cycle or t.
+					// if a substitution was made since the last line was read
+					// or the last t (`T`: if none was).
 					let target = extract_variant!(command, BranchTarget);
 					context.substitution_made = false;
 					if target.is_some() {
@@ -8577,16 +8834,69 @@ fn process_file(
 				'w' => {
 					// Append the pattern space to the specified file.
 					let writer = extract_variant!(command, NamedWriter);
-					writer.borrow_mut().write_line(pattern.as_str()?, output, context.in_place, host)?;
+					let has_newline = pattern.is_newline_terminated();
+					writer.borrow_mut().write_line(pattern.as_str()?, has_newline, output, context.in_place, host)?;
 				},
+				'W' => {
+					// Append the pattern space's first line to the file.
+					let writer = extract_variant!(command, NamedWriter);
+					let text = pattern.as_str()?;
+					let (line, has_newline) = match text.find(context.line_end()) {
+						Some(end) => (&text[..end], true),
+						None => (text, pattern.is_newline_terminated()),
+					};
+					writer.borrow_mut().write_line(line, has_newline, output, context.in_place, host)?;
+				},
+				'R' => {
+					// Copy the file's next line to standard output at a later point.
+					let path = extract_variant!(command, Path);
+					let end = if context.null_data { 0 } else { b'\n' };
+					let mut line = Vec::new();
+					let mut files = context.line_files.borrow_mut();
+					if let Some(file) = files
+						.entry(path.clone())
+						.or_insert_with(|| context.paths.fs().open(path).ok().map(BufReader::new))
+					{
+						file.read_until(end, &mut line)?;
+					}
+					drop(files);
+					if !line.is_empty() {
+						let has_newline = line.pop_if(|byte| *byte == end).is_some();
+						if has_newline && context.crlf {
+							line.pop_if(|byte| *byte == b'\r');
+						}
+						context
+							.append_elements
+							.push(AppendElement::Line(decode_raw(&line), has_newline));
+					}
+				},
+				'e' => {
+					let source = extract_variant!(command, Text);
+					if source.is_empty() {
+						execute(&mut pattern, &command.location, context, host)?;
+					} else {
+						// Write what the command prints before anything else.
+						let printed = command_output(source, host).or_else(|e| {
+							input_runtime_error(
+								&command.location,
+								context,
+								format!("failed to execute shell command: {e}"),
+							)
+						})?;
+						if !printed.is_empty() {
+							output.write_str(decode_raw(&printed))?;
+						}
+					}
+				},
+				'F' => {
+					let name = context.input_file.display();
+					output.write_own(name.to_string(), context.in_place)?;
+				},
+				'v' => {},
 				'x' => {
 					// Exchange the contents of the pattern and hold spaces.
 					let (pat_content, pat_has_newline) = pattern.fields_mut()?;
-
-					// Swap newline if hold space is logically non-empty.
-					if !context.hold.content.is_empty() || context.hold.has_newline {
-						std::mem::swap(pat_has_newline, &mut context.hold.has_newline);
-					}
+					std::mem::swap(pat_has_newline, &mut context.hold.has_newline);
 					std::mem::swap(pat_content, &mut context.hold.content);
 				},
 				'y' => {
@@ -8604,7 +8914,7 @@ fn process_file(
 				},
 				'=' => {
 					// Output current line number.
-					output.write_str(format!("{}\n", context.line_number))?;
+					output.write_own(context.line_number.to_string(), context.in_place)?;
 				},
 				// The compilation should supply only valid codes.
 				_ => panic!("invalid command code"),
@@ -8613,7 +8923,7 @@ fn process_file(
 			current.clone_from(&command.next);
 		}
 
-		if !context.quiet {
+		if !context.quiet && !deleted {
 			write_chunk(output, context, &pattern)?;
 		}
 
@@ -8627,12 +8937,11 @@ fn process_file(
 
 	// Handle any N command remains.
 	if context.separate
-		&& !context.quiet
 		&& let Some(action) = context.input_action.take()
+		&& let Some(line) = action.prepend
+		&& !context.quiet
 	{
-		let mut pending = action.prepend;
-		pending.push('\n');
-		output.write_str(pending)?;
+		output.write_line_of(line, action.has_newline)?;
 		if context.unbuffered {
 			output.flush()?;
 		}
@@ -8646,13 +8955,12 @@ fn reset_latched_address_ranges(range_commands: &mut [Rc<RefCell<Command>>]) {
 	for cmd_rc in range_commands.iter() {
 		let mut cmd = cmd_rc.borrow_mut();
 
-		cmd.start_line =
-            // Check for address-spec line 0 pre-latch extension.
-            if let Some(addr1) = &cmd.addr1 && matches!(addr1, Address::Line(0)) {
-                Some(0)
-            } else {
-                None
-            };
+		// `0,/re/` is active before the first line.
+		cmd.range = if matches!(cmd.addr1, Some(Address::Line(0))) {
+			RangeState::Active(0)
+		} else {
+			RangeState::Idle
+		};
 	}
 }
 
@@ -8669,15 +8977,20 @@ pub fn process_all_files(
 
 	let mut in_place =
 		InPlace::new_with_stdout(context.clone(), host.stdout_clone(), host.stdout_is_regular_file());
-	let last_file_index = files.len() - 1;
+	// `$` is the last line of the last file that has one.
+	let has_lines = |path: &PathBuf| {
+		path.as_os_str() == "-"
+			|| host
+				.fs()
+				.metadata(host.resolve(path))
+				.is_ok_and(|meta| !meta.is_dir() && (!meta.is_file() || meta.len() > 0))
+	};
+	let last = files.len() - 1;
+	let last_file_index = if last == 0 { 0 } else { files.iter().rposition(has_lines).unwrap_or(last) };
 
 	for (index, path) in files.iter().enumerate() {
 		context.last_file = index == last_file_index;
-		let mut reader = LineReader::open_with_host(path, host)
-			.map_err_context(|| format!("error opening input file {}", path.quote()))?;
-		let resolved_path = host.resolve(path);
-		let output = in_place.begin(&resolved_path)?;
-
+		let ends = LineEnds { byte: if context.null_data { 0 } else { b'\n' }, crlf: context.crlf };
 		if context.separate || index == 0 {
 			context.line_number = 0;
 			reset_latched_address_ranges(&mut context.range_commands);
@@ -8685,9 +8998,28 @@ pub fn process_all_files(
 			// Reset hold space for separate file processing
 			context.hold.content.clear();
 			context.hold.has_newline = true;
+			// `R` starts again at the top.
+			context.line_files.borrow_mut().clear();
 		}
 
+		let mut reader = match LineReader::open_with_host(path, ends, host) {
+			Ok(reader) => reader,
+			Err(error) => {
+				let is_dir = error.kind() == io::ErrorKind::IsADirectory;
+				let path = path.display();
+				let _ = match (is_dir, context.in_place) {
+					(true, true) => writeln!(host.stderr, "sed: couldn't edit {path}: not a regular file"),
+					(true, false) => writeln!(host.stderr, "sed: read error on {path}: Is a directory"),
+					_ => writeln!(host.stderr, "sed: can't read {path}: {}", crate::host::strip_errno(&error)),
+				};
+				host.fail(if is_dir { 4 } else { 2 });
+				continue;
+			},
+		};
+		let resolved_path = host.resolve(path);
+		let output = in_place.begin(&resolved_path)?;
 		context.input_name = path.quote().to_string();
+		context.input_file.clone_from(path);
 		process_file(commands.clone(), &mut reader, output, context, host)?;
 
 		// Handle any N command remains.
@@ -8695,10 +9027,9 @@ pub fn process_all_files(
 			&& !context.separate
 			&& !context.quiet
 			&& let Some(action) = context.input_action.take()
+			&& let Some(line) = action.prepend
 		{
-			let mut pending = action.prepend;
-			pending.push('\n');
-			output.write_str(pending)?;
+			output.write_line_of(line, action.has_newline)?;
 		}
 
 		in_place.end()?;
@@ -8891,6 +9222,9 @@ pub struct ScriptLineProvider {
 	state:   State,
 	stdin:   Option<OpenFile>,
 	paths:   ShellPaths,
+	/// Whether every line so far leaves `\r\n` line ends to sed
+	/// ([`crate::host::takes_crlf`]).
+	pub crlf: bool,
 }
 
 /// Encapsulation of the script line provider's state
@@ -8909,12 +9243,12 @@ impl ScriptLineProvider {
 	/// Construct the script provider from the specified script sources
 	#[cfg(test)]
 	pub fn new(sources: Vec<ScriptValue>) -> Self {
-		Self { sources, state: State::NotStarted, stdin: None, paths: ShellPaths::default() }
+		Self { sources, state: State::NotStarted, stdin: None, paths: ShellPaths::default(), crlf: crate::host::takes_crlf([""]) }
 	}
 
 	/// Constructs a provider with the builtin stdin stream.
 	pub fn with_stdin(sources: Vec<ScriptValue>, stdin: OpenFile, paths: ShellPaths) -> Self {
-		Self { sources, state: State::NotStarted, stdin: Some(stdin), paths }
+		Self { sources, state: State::NotStarted, stdin: Some(stdin), paths, crlf: crate::host::takes_crlf([""]) }
 	}
 
 	/// Return the currently processed script line number.
@@ -8950,7 +9284,9 @@ impl ScriptLineProvider {
 						// Remove trailing newline
 						if line.ends_with('\n') {
 							line.pop();
+							line.truncate(pi_vfs::posix::chop_cr(line.as_bytes()).len());
 						}
+						self.crlf &= crate::host::takes_crlf([&line]);
 						return Ok(Some(line));
 					}
 				},
@@ -9032,6 +9368,7 @@ impl ScriptLineProvider {
 			sources: vec![],
 			stdin: None,
 			paths: ShellPaths::default(),
+			crlf: false,
 			state:   State::Active {
 				input_name: input_name.to_string(),
 				line_number,
@@ -9254,7 +9591,7 @@ fn is_in_place_flag(arg: &OsString) -> bool {
 		&& !cluster.starts_with('-')
 		&& prefix
 			.chars()
-			.all(|flag| matches!(flag, 'a' | 'E' | 'r' | 'n' | 's' | 'u' | 'z'))
+			.all(|flag| matches!(flag, 'a' | 'b' | 'E' | 'r' | 'n' | 's' | 'u' | 'z'))
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -9317,6 +9654,11 @@ fn uu_app() -> Command {
 			arg!(-s --separate "Consider files as separate rather than as a long stream."),
 			arg!(--sandbox "Operate in a sandbox by disabling e/r/w commands."),
 			arg!(-u --unbuffered "Load minimal input data and flush output buffers regularly."),
+			Arg::new("binary")
+				.short('b')
+				.long("binary")
+				.help("Keep the CR of CR+LF line ends in the pattern space.")
+				.action(clap::ArgAction::SetTrue),
 			Arg::new("null-data")
 				.short('z')
 				.long("null-data")
@@ -9410,16 +9752,19 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext 
 		length:           matches.get_one::<u32>("length").map_or(70, |v| *v as usize),
 		quiet:            matches.get_flag("quiet"),
 		posix:            matches.get_flag("posix"),
-		separate:         matches.get_flag("separate"),
+		separate:         matches.get_flag("separate") || matches.contains_id("in-place"),
 		sandbox:          matches.get_flag("sandbox"),
 		unbuffered:       matches.get_flag("unbuffered"),
 		null_data:        matches.get_flag("null-data"),
+		binary:           matches.get_flag("binary"),
+		crlf:             false,
 		paths:            paths.clone(),
 
 		// Other context
 		input_name:           "<stdin>".to_string(),
+		input_file:           PathBuf::from("-"),
+		line_files:           Default::default(),
 		line_number:          0,
-		last_address:         false,
 		last_line:            false,
 		last_file:            false,
 		stop_processing:      false,
@@ -9444,6 +9789,8 @@ matches_parser!(Sed, uu_app);
 
 impl Utility for Sed {
 	const NAME: &'static str = "sed";
+	/// `e` and `s///e`.
+	const RUNS_COMMANDS: bool = true;
 
 	fn rewrite_argv(argv: Vec<OsString>) -> Result<Vec<OsString>, String> {
 		Ok(normalize_args(argv))
@@ -9746,6 +10093,58 @@ mod tests {
 	}
 
 	#[test]
+	fn builtin_reads_the_scripts_gnu_sed_reads() {
+		// (options and script, what GNU sed prints for `a b c bc`, a line each)
+		for (args, expected) in [
+			(&["-n", "2{p}"][..], "b\n"),
+			(&["/b/{N;/c/d}"], "a\nbc\n"),
+			(&["2{s/b/X/}"], "a\nX\nc\nbc\n"),
+			(&["-n", "/b/ { /c/ { s/b/X/gp } } # done"], "Xc\n"),
+			(&["-n", "2p#c"], "b\n"),
+			(&["n;d"], "a\nc\n"),
+			(&["$!n;s/./X/"], "a\nX\nc\nXc\n"),
+			(&["-n", "n;p"], "b\nbc\n"),
+			(&["-n", "n;n;n;n;p"], ""),
+			(&["1a Q\nn;d"], "a\nQ\nc\n"),
+			(&["s/b/X/;T;s/$/!/"], "a\nX!\nc\nXc!\n"),
+			(&["-n", "1F;v 4.2"], "-\n"),
+			(&["-n", "N;W /dev/stdout"], "a\nc\n"),
+			(&[r"s/c\>/X/"], "a\nb\nX\nbX\n"),
+			(&[r"s/\<c/X/"], "a\nb\nX\nbc\n"),
+			(&[r"N;s/\`./X/;s/.\'/Y/"], "X\nY\nX\nbY\n"),
+			(&["-E", r"N;s/(\`.|c\')/X/g"], "X\nb\nX\nbX\n"),
+			(&[r"/\(b\)\1*c\>/!d"], "bc\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "a\nb\nc\nbc\n", "/");
+			assert_eq!((code, capture.out()), (0, expected.to_owned()), "{args:?} {}", capture.err());
+		}
+		for script in ["{p", "p}", "{p}p", "2p x", "s/a/b/pp", "}"] {
+			let (code, _) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
+			assert_eq!(code, 1, "{script}");
+		}
+	}
+
+	#[test]
+	fn builtin_reads_and_writes_files_by_the_line() {
+		let dir = tempfile::tempdir().unwrap();
+		for (name, text) in [("a", "1\n2\n3\n"), ("b", "4\n5\n"), ("ends", "x\ny")] {
+			std::fs::write(dir.path().join(name), text).unwrap();
+		}
+		for (args, expected) in [
+			(&["R ends", "a"][..], "1\nx\n2\ny3\n"),
+			(&["-e", "R b", "-e", "R b", "a"], "1\n4\n5\n2\n3\n"),
+			(&["n;d", "a", "b"], "1\n3\n5\n"),
+			(&["-s", "n;d", "a", "b"], "1\n3\n4\n"),
+			(&["-n", "-s", "N;N;N;p", "a", "b"], ""),
+			(&["-n", "1w out\n3w out", "a"], ""),
+			(&["", "out"], "1\n3\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "", dir.path());
+			assert_eq!((code, capture.out()), (0, expected.to_owned()), "{args:?} {}", capture.err());
+		}
+	}
+
+	#[test]
 	fn builtin_matches_word_boundaries_in_regexes() {
 		// `\b` is a word boundary in substitutions and addresses, BRE and ERE alike.
 		let (code, capture) =
@@ -9805,6 +10204,85 @@ mod tests {
 		);
 		assert_eq!((code, capture.err()), (0, String::new()));
 		assert_eq!(capture.stdout(), b"cafe y\n\xc4\xe3\xba\xc3 END\nlast \xff");
+	}
+
+	/// What GNU sed 4.9 prints for the lines 1 to 12.
+	#[test]
+	fn ranges_start_and_end_as_gnu_has_them() {
+		let input: String = (1..=12).map(|n| format!("{n}\n")).collect();
+		for (script, lines) in [
+			("2~5,4p", "2 3 4 7 12"),
+			("2,~2p", "2 3 4"),
+			("3,~2p", "3 4"),
+			("2,~0p", "2"),
+			("2,1~5p", "2 3 4 5 6"),
+			("1,1~5p", "1"),
+			("3,1p", "3"),
+			("n;n;2,4p", "3"),
+			("n;n;2p", ""),
+			("n;n;n;n;2,3p", ""),
+			("n;n;n;n;2,/x/p", "5 10"),
+			("n;n;n;n;2,+1p", "5 10"),
+			("2,4{N;N;N;p}", "2 3 4 5"),
+			("2,+1{N;N;N;p}", "2 3 4 5 6 7 8 9"),
+			("/1$/M,/2/Mp", "1 2 11 12"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&["-n", script], &input, "/");
+			let printed = capture.out().split_whitespace().collect::<Vec<_>>().join(" ");
+			assert_eq!((code, printed.as_str()), (0, lines), "{script}");
+		}
+		for script in ["1,p", "1,x", "0~0p", "1,2q", "1,2Q"] {
+			let (code, _) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
+			assert_eq!(code, 1, "{script}");
+		}
+	}
+
+	#[test]
+	fn a_missing_last_newline_stays_missing() {
+		let dir = tempfile::tempdir().unwrap();
+		for (script, input, printed, written) in [
+			("w out", "a\nb", "a\nb", "a\nb"),
+			("W out", "a\nb", "a\nb", "a\nb"),
+			("$!N;W out", "a\nb", "a\nb", "a\n"),
+			("s/b/X/w out", "a\nb", "a\nX", "X"),
+			("w out\n$w out", "a\nb", "a\nb", "a\nb\nb"),
+			("p;s/a//", "a", "a\n", ""),
+			("r none", "a", "a\n", ""),
+			("$!N;a new\nN", "a\nb\nc", "new\na\nb\nc", ""),
+			("a new\nN", "a\n", "a\nnew\n", ""),
+			("2,$c new", "a\nb\n", "a\nnew\n", ""),
+			("a new\nQ", "a\n", "", ""),
+		] {
+			std::fs::write(dir.path().join("out"), "").unwrap();
+			let (_, capture) = crate::host::run_util::<Sed>(&[script], input, dir.path());
+			assert_eq!(capture.out(), printed, "{script}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), written, "{script}");
+		}
+	}
+
+	#[test]
+	fn l_lists_bytes_and_folds_as_gnu_does() {
+		for (args, out) in [
+			(&["-n", "N;l"][..], "a\\303\\251\\nb$\n"),
+			(&["-n", "N;l 5"], "a\\\n\\303\\\n\\251\\\n\\nb$\n"),
+			(&["-n", "1l 0"], "a\\303\\251$\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "a\u{e9}\nb\n", "/");
+			assert_eq!((code, capture.out().as_str()), (0, out), "{args:?}");
+		}
+	}
+
+	#[test]
+	fn in_place_takes_each_file_by_itself() {
+		let dir = tempfile::tempdir().unwrap();
+		for name in ["f", "g"] {
+			std::fs::write(dir.path().join(name), "a\nb\n").unwrap();
+		}
+		let (code, _) = crate::host::run_util::<Sed>(&["-i", "1s/$/!/;$d", "f", "g"], "", dir.path());
+		assert_eq!(code, 0);
+		for name in ["f", "g"] {
+			assert_eq!(std::fs::read_to_string(dir.path().join(name)).unwrap(), "a!\n");
+		}
 	}
 
 	#[test]

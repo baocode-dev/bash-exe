@@ -133,6 +133,15 @@ impl Resolver {
 				self.expr(func, cond)?;
 				self.stmts(func, body)?;
 			},
+			Stmt::Switch { value, cases } => {
+				self.expr(func, value)?;
+				for (label, body) in cases {
+					if let Some(label) = label {
+						self.expr(func, label)?;
+					}
+					self.stmts(func, body)?;
+				}
+			},
 			Stmt::Exit(value) | Stmt::Return(value) => {
 				if let Some(value) = value {
 					self.expr(func, value)?;
@@ -181,13 +190,19 @@ impl Resolver {
 				self.expr(func, t)?;
 				self.expr(func, f)?;
 			},
-			Expr::Call(Func::Length, args) if matches!(args.first(), Some(Expr::Var(_))) => {
+			Expr::Call(Func::Length | Func::Isarray | Func::Typeof, args) if matches!(args.first(), Some(Expr::Var(_))) => {
 				if let Some(Expr::Var(var)) = args.first() {
 					// length(x) takes a scalar or an array.
 					self.record(func, &var.name, Type::Unknown, var.pos)?;
 				}
 			},
 			Expr::Call(_, args) => self.exprs(func, args)?,
+			Expr::ArrayCall(_, args, arrays) => {
+				self.exprs(func, args)?;
+				for array in arrays {
+					self.record(func, &array.name, Type::Array, array.pos)?;
+				}
+			},
 			Expr::Split(s, array, sep) => {
 				self.expr(func, s)?;
 				self.record(func, &array.name, Type::Array, array.pos)?;
@@ -251,7 +266,7 @@ impl Resolver {
 		for (index, function) in prog.functions.iter().enumerate() {
 			self.stmts(Some(index), &function.body)?;
 		}
-		for stmts in &prog.begin {
+		for stmts in prog.begin.iter().chain(&prog.begin_file).chain(&prog.end_file) {
 			self.stmts(None, stmts)?;
 		}
 		for action in &prog.actions {
@@ -351,6 +366,15 @@ impl Assigner<'_> {
 				self.expr(func, cond);
 				self.stmts(func, body);
 			},
+			Stmt::Switch { value, cases } => {
+				self.expr(func, value);
+				for (label, body) in cases {
+					if let Some(label) = label {
+						self.expr(func, label);
+					}
+					self.stmts(func, body);
+				}
+			},
 			Stmt::Exit(value) | Stmt::Return(value) => {
 				if let Some(value) = value {
 					self.expr(func, value);
@@ -410,7 +434,19 @@ impl Assigner<'_> {
 					*expr = Expr::LengthArray(array);
 				}
 			},
+			Expr::Call(asked @ (Func::Isarray | Func::Typeof), args)
+				if matches!(args.first(), Some(Expr::Var(var)) if self.is_array(func, &var.name)) =>
+			{
+				let isarray = *asked == Func::Isarray;
+				*expr = if isarray { Expr::Num(1.0) } else { Expr::Str(Rc::from(&b"array"[..])) };
+			},
 			Expr::Call(_, args) => self.exprs(func, args),
+			Expr::ArrayCall(_, args, arrays) => {
+				self.exprs(func, args);
+				for array in arrays {
+					array.slot = self.array(func, &array.name);
+				}
+			},
 			Expr::Split(s, array, sep) => {
 				self.expr(func, s);
 				array.slot = self.array(func, &array.name);
@@ -529,7 +565,7 @@ pub(super) fn resolve(prog: &mut Program) -> RResult<()> {
 	for (index, function) in prog.functions.iter_mut().enumerate() {
 		assigner.stmts(Some(index), &mut function.body);
 	}
-	for stmts in &mut prog.begin {
+	for stmts in prog.begin.iter_mut().chain(&mut prog.begin_file).chain(&mut prog.end_file) {
 		assigner.stmts(None, stmts);
 	}
 	for action in &mut prog.actions {

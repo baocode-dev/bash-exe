@@ -24,6 +24,52 @@ fn run(prog: &str, stdin: &str) -> String {
 	out
 }
 
+/// gawk's additions: (program, input, what gawk 5 prints).
+const GAWK: &[(&str, &str, &str)] = &[
+	(r#"{print gensub(/([a-z]) (.*)/,"\\2-\\1","g")}"#, "b 2\n", "2-b\n"),
+	(r#"BEGIN{print gensub(/a/,"[&]\\&",2,"aaa"), gensub("x","y","g","aaa")}"#, "", "a[a]&a aaa\n"),
+	(r#"BEGIN{print gensub(/(a|ab)(c|bcd)?/,"<\\1,\\2>",1,"abcd")}"#, "", "<a,bcd>\n"),
+	(
+		r#"match($0,/([a-z]) ([0-9]+)/,m){print m[0],m[1],m[2],m[2,"start"],m[2,"length"]}"#,
+		"-a 10\n",
+		"a 10 a 10 4 2\n",
+	),
+	("{a[NR]=$1} END{n=asort(a); for(i=1;i<=n;i++) print a[i]}", "b\n10\n9\na\n", "9\n10\na\nb\n"),
+	("{a[$1]=NR} END{n=asorti(a,b); for(i=1;i<=n;i++) print b[i], a[b[i]]}", "b\na\n", "a 2\nb 1\n"),
+	(r#"BEGIN{print strtonum("0x1f"), strtonum("017"), strtonum("089"), strtonum("-011"), strtonum("12ab")}"#, "", "31 15 89 -11 12\n"),
+	("BEGIN{print and(12,10), or(12,10), xor(12,10), lshift(1,4), rshift(16,2), compl(0)}", "", "8 14 6 16 4 9007199254740991\n"),
+	(r#"BEGIN{PROCINFO["sorted_in"]="@ind_num_desc"} {a[$1]} END{for(k in a) print k}"#, "9\n10\n1\n", "10\n9\n1\n"),
+	(r#"BEGIN{PROCINFO["sorted_in"]="@val_num_asc"} {a[$1]=$2} END{for(k in a) print k}"#, "x 9\ny 10\nz 1\n", "z\nx\ny\n"),
+	(
+		r#"function by(i1,v1,i2,v2){return v2-v1} BEGIN{PROCINFO["sorted_in"]="by"} {a[$1]=$2} END{for(k in a) print k}"#,
+		"x 9\ny 10\nz 1\n",
+		"y\nx\nz\n",
+	),
+	("BEGIN{IGNORECASE=1} /B/{print} $1==\"C\"{print \"eq\"}", "b\nc\n", "b\neq\n"),
+	(r#"BEGIN{FPAT="([^,]*)|(\"[^\"]+\")"} {print NF; print $2; print $3}"#, "a,\"b,c\",,d\n", "4\n\"b,c\"\n\n"),
+	(r#"BEGIN{FIELDWIDTHS="1 1:2 *"} {print $1 "|" $2 "|" $3; FS=":"} END{print $1}"#, "abcdef\nx:y\n", "a|cd|ef\nx|y|\nx\n"),
+	(r#"BEGIN{RS="[0-9]"} {printf "%s<%s>", $1, RT}"#, "a1b2c", "a<1>b<2>c<>"),
+	("BEGINFILE{print \"in\"} {print} ENDFILE{print \"out\", FNR}", "a\nb\n", "in\na\nb\nout 2\n"),
+	(
+		r#"{switch($1){case 1: print "one"; break; case /^t/: print "t"; case "x": print "x"; break; default: print "other"}}"#,
+		"1\ntwo\nx\n5\n",
+		"one\nt\nx\nx\nother\n",
+	),
+	(r#"BEGIN{a[1]; print typeof(a), typeof(1), typeof("a"), typeof(u), isarray(a), isarray(u)}"#, "", "array number string untyped 1 0\n"),
+	(r#"BEGIN{n=patsplit("a1bc2",p,/[a-z]+/,s); print n, p[1], p[2], s[1], s[2]}"#, "", "2 a bc 1 2\n"),
+	(r#"BEGIN{n=split("a:b;c",p,/[:;]/,s); print n, p[3], s[1], s[2]}"#, "", "3 c : ;\n"),
+	(r#"BEGIN{print mktime("2024 01 02 03 04 05",1), mktime("2023 13 32 00 00 00",1), mktime("x")}"#, "", "1704164645 1706745600 -1\n"),
+	// Names of its own a portable program may use.
+	("function xor(a,b){return a b} BEGIN{or=1; case=2; print xor(or,case)}", "", "12\n"),
+];
+
+#[test]
+fn gawk_additions() {
+	for (prog, input, expected) in GAWK {
+		assert_eq!(run(prog, input), *expected, "{prog}");
+	}
+}
+
 /// Programs from GoAWK's table: (program, input, expected output).
 const TABLE: &[(&str, &str, &str)] = &[
 	("1", "foo", "foo\n"),

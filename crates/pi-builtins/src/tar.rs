@@ -1484,6 +1484,7 @@ impl Creator<'_> {
 		}
 		let size = metadata.len();
 		let mut header = self.header(metadata, EntryType::Regular, size);
+		header.set_mode(metadata.mode_at(path) & 0o7777);
 		let mut data = FileData {
 			file,
 			remaining: size,

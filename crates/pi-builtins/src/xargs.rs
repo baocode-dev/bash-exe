@@ -19,6 +19,7 @@ mod options {
 	pub const ARG_FILE: &str = "arg-file";
 	pub const DELIMITER: &str = "delimiter";
 	pub const EXIT: &str = "exit";
+	pub const EOF: &str = "eof";
 	pub const MAX_ARGS: &str = "max-args";
 	pub const MAX_CHARS: &str = "max-chars";
 	pub const MAX_LINES: &str = "max-lines";
@@ -35,6 +36,8 @@ struct Options {
 	arg_file:                Option<String>,
 	delimiter:               Option<u8>,
 	interactive:            bool,
+	/// `-E`: the argument that ends the input.
+	end_word:                Option<String>,
 	exit_if_pass_char_limit: bool,
 	max_args:                Option<usize>,
 	max_chars:               Option<usize>,
@@ -579,6 +582,24 @@ trait ArgumentReader {
 	fn next(&mut self, host: &mut Host) -> io::Result<Option<Argument>>;
 }
 
+/// The arguments of `args` up to one that is `word`.
+struct UntilWord {
+	args:  Box<dyn ArgumentReader>,
+	word:  String,
+	ended: bool,
+}
+
+impl ArgumentReader for UntilWord {
+	fn next(&mut self, host: &mut Host) -> io::Result<Option<Argument>> {
+		if self.ended {
+			return Ok(None);
+		}
+		let next = self.args.next(host)?.filter(|argument| argument.arg != *self.word);
+		self.ended = next.is_none();
+		Ok(next)
+	}
+}
+
 struct WhitespaceDelimitedArgumentReader {
 	rd:      InputSource,
 	pending: Vec<u8>,
@@ -608,6 +629,8 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 		}
 
 		let mut escape: Option<Escape> = None;
+		// Quotes make an argument even around nothing.
+		let mut quoted = false;
 		let mut i = 0;
 		loop {
 			if i == pending.len() {
@@ -628,7 +651,7 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 							format!("Unterminated quote: {q}"),
 						));
 					}
-					if i == 0 {
+					if result.is_empty() && !quoted {
 						return Ok(None);
 					}
 					pending.clear();
@@ -646,10 +669,13 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 					result.push(c);
 					escape = None;
 				},
-				(None, c @ (b'"' | b'\'')) => escape = Some(Escape::Quote(c)),
+				(None, c @ (b'"' | b'\'')) => {
+					escape = Some(Escape::Quote(c));
+					quoted = true;
+				},
 				(None, b'\\') => escape = Some(Escape::Slash),
 				(None, c) if c.is_ascii_whitespace() => {
-					if !result.is_empty() {
+					if !result.is_empty() || quoted {
 						terminated_by_newline = c == b'\n';
 						break;
 					}
@@ -678,16 +704,19 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 struct ByteDelimitedArgumentReader {
 	rd:        InputSource,
 	delimiter: u8,
+	/// `-I` without a delimiter named: an item is a line without the blanks it
+	/// begins with, and a blank line is none.
+	is_whole_line: bool,
 	pending:   Vec<u8>,
 }
 
 impl ByteDelimitedArgumentReader {
-	fn new(rd: impl Read + Send + 'static, delimiter: u8) -> Self {
-		Self { rd: InputSource::Reader(Box::new(rd)), delimiter, pending: vec![] }
+	fn new(rd: impl Read + Send + 'static, delimiter: u8, is_whole_line: bool) -> Self {
+		Self { rd: InputSource::Reader(Box::new(rd)), delimiter, is_whole_line, pending: vec![] }
 	}
 
-	fn stdin(delimiter: u8) -> Self {
-		Self { rd: InputSource::Stdin, delimiter, pending: vec![] }
+	fn stdin(delimiter: u8, is_whole_line: bool) -> Self {
+		Self { rd: InputSource::Stdin, delimiter, is_whole_line, pending: vec![] }
 	}
 }
 
@@ -699,6 +728,9 @@ impl ArgumentReader for ByteDelimitedArgumentReader {
 				if let Some(index) = self.pending.iter().position(|byte| *byte == self.delimiter) {
 					result.extend_from_slice(&self.pending[..index]);
 					self.pending.drain(..=index);
+					if self.delimiter == b'\n' {
+						result.truncate(pi_vfs::posix::chop_cr(&result).len());
+					}
 					break;
 				}
 				result.append(&mut self.pending);
@@ -716,8 +748,12 @@ impl ArgumentReader for ByteDelimitedArgumentReader {
 				}
 				self.pending.extend_from_slice(&buf[..bytes_read]);
 			}
-			if result.is_empty() {
-				continue;
+			if self.is_whole_line {
+				let blanks = result.iter().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
+				result.drain(..blanks);
+				if result.is_empty() {
+					continue;
+				}
 			}
 			return Ok(Some(Argument {
 				arg:  String::from_utf8_lossy_owned(result).into(),
@@ -978,6 +1014,12 @@ fn app() -> clap::Command {
 				.value_parser(parse_delimiter),
 		)
 		.arg(
+			Arg::new(options::EOF)
+				.short('E')
+				.value_name("eof-str")
+				.help("End the input at this argument"),
+		)
+		.arg(
 			Arg::new(options::EXIT)
 				.short('x')
 				.long(options::EXIT)
@@ -1082,6 +1124,7 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 			.map(std::borrow::ToOwned::to_owned),
 		delimiter:               matches.get_one::<u8>(options::DELIMITER).copied(),
 		interactive:             matches.get_flag(options::INTERACTIVE),
+		end_word:                matches.get_one::<String>(options::EOF).cloned().filter(|word| !word.is_empty()),
 		exit_if_pass_char_limit: matches.get_flag(options::EXIT),
 		max_args:                matches.get_one::<usize>(options::MAX_ARGS).copied(),
 		max_chars:               matches.get_one::<usize>(options::MAX_CHARS).copied(),
@@ -1137,19 +1180,25 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 	builder_options.interactive = options.interactive;
 	builder_options.verbose = options.verbose;
 
+	let is_whole_line = options.delimiter.is_none() && !options.null;
 	let args: Box<dyn ArgumentReader> = match (&options.arg_file, delimiter) {
 		(Some(path), Some(delimiter)) => {
 			let file = host.fs().open(host.resolve(path))
-				.map_err(|e| format!("Failed to open {path}: {e}"))?;
-			Box::new(ByteDelimitedArgumentReader::new(file, delimiter))
+				.map_err(|e| format!("Cannot open input file '{path}': {}", crate::host::strip_errno(&e)))?;
+			Box::new(ByteDelimitedArgumentReader::new(file, delimiter, is_whole_line))
 		},
 		(Some(path), None) => {
 			let file = host.fs().open(host.resolve(path))
-				.map_err(|e| format!("Failed to open {path}: {e}"))?;
+				.map_err(|e| format!("Cannot open input file '{path}': {}", crate::host::strip_errno(&e)))?;
 			Box::new(WhitespaceDelimitedArgumentReader::new(file))
 		},
-		(None, Some(delimiter)) => Box::new(ByteDelimitedArgumentReader::stdin(delimiter)),
+		(None, Some(delimiter)) => Box::new(ByteDelimitedArgumentReader::stdin(delimiter, is_whole_line)),
 		(None, None) => Box::new(WhitespaceDelimitedArgumentReader::stdin()),
+	};
+	// As GNU, not where the input is cut at a delimiter.
+	let args = match options.end_word {
+		Some(word) if is_whole_line => Box::new(UntilWord { args, word, ended: false }),
+		_ => args,
 	};
 
 	let result = process_input(
@@ -1500,6 +1549,7 @@ mod tests {
 				Chunk::Data(b"!ij"),
 			]),
 			b'!',
+			true,
 		);
 		let (mut host, _) = Host::for_test("xargs", "", ".");
 
@@ -1549,7 +1599,7 @@ mod tests {
 	#[tokio::test]
 	async fn child_stdout_is_captured_through_host() {
 		let (code, out, err) = run_simple(&["echo"], "a b c\n").await;
-		assert_eq!(code, 0);
+		assert_eq!(code, 0, "{err}");
 		assert_eq!(out, "a b c\n");
 		assert_eq!(err, "");
 	}
@@ -1702,6 +1752,17 @@ mod tests {
 		.await;
 		assert_eq!(code, 0);
 		assert_eq!(out, "hello\n");
+	}
+
+	#[tokio::test]
+	async fn replacing_drops_the_blanks_a_line_begins_with() {
+		let dir = std::env::temp_dir();
+		let (code, out, _) =
+			xargs_in(&dir, &["-I{}", "echo", "[{}]"], "  a b \n \t\n\n\tc\n   ").await;
+		assert_eq!((code, out.as_str()), (0, "[a b ]\n[c]\n"));
+		let (code, out, _) =
+			xargs_in(&dir, &["-d", "\\n", "-I{}", "echo", "[{}]"], "  a\n").await;
+		assert_eq!((code, out.as_str()), (0, "[  a]\n"));
 	}
 
 	#[tokio::test]

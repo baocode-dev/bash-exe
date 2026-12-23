@@ -523,6 +523,8 @@ enum RegexEngine {
 
 #[derive(Clone)]
 struct SearchOptions {
+	/// Whether `\r\n` ends a line like `\n`.
+	crlf:                bool,
 	line_number:         bool,
 	column:              bool,
 	byte_offset:         bool,
@@ -634,7 +636,7 @@ impl<M: Matcher, W: Write> RgSink<'_, M, W> {
 		line_offset: u64,
 	) -> io::Result<()> {
 		let matcher = self.matcher;
-		for_each_nonempty_match(matcher, line, line_offset, |found, match_offset| {
+		for_each_nonempty_match(matcher, None, line, line_offset, |found, match_offset| {
 			self.write_prefix(line_number, Some(found.start() + 1), match_offset, b':')?;
 			if let Some(replacement) = self.opts.replacement.as_deref() {
 				let matched = matcher
@@ -842,8 +844,16 @@ fn count_matches<M: Matcher>(matcher: &M, line: &[u8]) -> io::Result<u64> {
 	Ok(count)
 }
 
+/// Whether `\r\n` ends a line like `\n`: as `--crlf` and `--no-crlf` say, else as
+/// [`crate::host::takes_crlf`] does.
+fn ends_in_crlf(cli: &Rg, patterns: &[String]) -> bool {
+	!cli.null_data
+		&& !cli.no_crlf
+		&& (cli.crlf || (!cli.multiline && crate::host::takes_crlf(patterns)))
+}
+
 fn build_rust_matcher(patterns: &[String], cli: &Rg) -> Result<RegexMatcher, grep_regex::Error> {
-	let crlf = cli.crlf && !cli.no_crlf && !cli.null_data;
+	let crlf = ends_in_crlf(cli, patterns);
 	let mut builder = RegexMatcherBuilder::new();
 	builder
 		.case_insensitive(cli.ignore_case)
@@ -874,7 +884,7 @@ fn build_pcre_matcher(host: &Host, patterns: &[String], cli: &Rg) -> Result<Pcre
 		.fixed_strings(cli.fixed_strings && !cli.no_fixed_strings)
 		.multi_line(true)
 		.dotall(cli.multiline && cli.multiline_dotall)
-		.crlf(cli.crlf && !cli.no_crlf && !cli.null_data)
+		.crlf(ends_in_crlf(cli, patterns))
 		.utf(unicode)
 		.ucp(unicode)
 		.jit_if_available(pcre2_jit_enabled(host.var("OMP_PCRE2_JIT")));
@@ -943,7 +953,7 @@ fn build_searcher(
 		.heap_limit(Some(SEARCH_HEAP_LIMIT));
 	if cli.null_data {
 		builder.line_terminator(LineTerminator::byte(b'\0'));
-	} else if cli.crlf && !cli.no_crlf {
+	} else if opts.crlf {
 		builder.line_terminator(LineTerminator::crlf());
 	}
 	Ok(builder)
@@ -1000,6 +1010,8 @@ fn search_options(cli: &Rg) -> SearchOptions {
 	let count_matches = cli.count_matches || (cli.count && cli.only_matching);
 	let line_number = (cli.line_number || cli.column || cli.vimgrep) && !cli.no_line_number;
 	SearchOptions {
+		// Set once the patterns are known ([`ends_in_crlf`]).
+		crlf: false,
 		line_number,
 		column: cli.column || cli.vimgrep,
 		byte_offset: cli.byte_offset,
@@ -2287,6 +2299,7 @@ impl AsyncUtility for Rg {
 	if patterns.is_empty() {
 		return 1;
 	}
+	opts.crlf = ends_in_crlf(&cli, &patterns);
 	let matcher = match build_matcher(host, &patterns, &cli) {
 		Ok(matcher) => matcher,
 		Err(error) => {

@@ -47,11 +47,13 @@ pub(super) struct RecordReader {
 	/// How far past `start` the current separator search already looked.
 	scanned: usize,
 	eof:     bool,
+	/// Where in `buf` the last record's separator is, until the next read.
+	term:    (usize, usize),
 }
 
 impl RecordReader {
 	pub fn new(src: Box<dyn Read>) -> Self {
-		Self { src, buf: Vec::new(), start: 0, scanned: 0, eof: false }
+		Self { src, buf: Vec::new(), start: 0, scanned: 0, eof: false, term: (0, 0) }
 	}
 
 	/// Reads more input; `false` at end of input.
@@ -85,8 +87,14 @@ impl RecordReader {
 	/// `skip` more.
 	fn take(&mut self, out: &mut Vec<u8>, len: usize, skip: usize) {
 		out.extend_from_slice(&self.buf[self.start..self.start + len]);
+		self.term = (self.start + len, self.start + len + skip);
 		self.start += len + skip;
 		self.scanned = 0;
+	}
+
+	/// The text that ended the record just read (gawk's `RT`).
+	pub fn terminator(&self) -> &[u8] {
+		&self.buf[self.term.0..self.term.1]
 	}
 
 	/// Reads the next record into `out` (cleared first); `false` at end of

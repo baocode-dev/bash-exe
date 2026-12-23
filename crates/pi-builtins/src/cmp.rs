@@ -33,6 +33,7 @@ const BUFFER_SIZE: usize = 64 * 1024;
 #[derive(Clone, Copy)]
 struct Options {
 	print_bytes: bool,
+	says_byte:   bool,
 	verbose:     bool,
 	quiet:       bool,
 	hex:         bool,
@@ -213,6 +214,12 @@ fn compare(matches: &ArgMatches, host: &mut Host) -> Result<i32, String> {
 	let (skip1, skip2) = skips(matches)?;
 	let options = Options {
 		print_bytes: matches.get_flag(OPT_PRINT_BYTES),
+		// POSIX's word is `char`; GNU says `byte` outside the C locale.
+		says_byte: ["LC_ALL", "LC_MESSAGES", "LANG"]
+			.into_iter()
+			.filter_map(|name| host.var(name))
+			.find(|value| !value.is_empty())
+			.is_some_and(|value| value != "C" && value != "POSIX"),
 		verbose: matches.get_flag(OPT_VERBOSE),
 		quiet: matches.get_flag(OPT_QUIET),
 		hex: matches.get_flag(OPT_HEX),
@@ -244,6 +251,10 @@ fn compare(matches: &ArgMatches, host: &mut Host) -> Result<i32, String> {
 		let input1 = open_input(&fs, name1, path1.as_deref().unwrap(), options.no_follow)?;
 		let input2 = stdin_input(&mut host.stdin);
 		compare_inputs(input1, input2, name1, name2, options, &mut stdout, &mut host.stderr, &cancel)
+	} else if options.skip1 == options.skip2
+		&& same_file(&fs, path1.as_deref().unwrap(), path2.as_deref().unwrap(), options.no_follow)
+	{
+		Ok(0)
 	} else {
 		let input1 = open_input(&fs, name1, path1.as_deref().unwrap(), options.no_follow)?;
 		let input2 = open_input(&fs, name2, path2.as_deref().unwrap(), options.no_follow)?;
@@ -322,6 +333,15 @@ fn parse_count(value: &str) -> Result<u64, String> {
 	parsed
 		.checked_mul(multiplier)
 		.ok_or_else(|| format!("byte count '{value}' is too large"))
+}
+
+/// Whether both paths name one regular file or one folder.
+fn same_file(fs: &BlockingFs, path1: &Path, path2: &Path, no_follow: bool) -> bool {
+	let id = |path: &Path| {
+		let metadata = if no_follow { fs.symlink_metadata(path) } else { fs.metadata(path) }.ok()?;
+		(metadata.is_file() || metadata.is_dir()).then(|| metadata.file_id())?
+	};
+	id(path1).is_some_and(|first| id(path2) == Some(first))
 }
 
 fn stdin_input(stdin: &mut Stdin) -> Input<'_> {
@@ -509,7 +529,7 @@ fn report_difference(
 		}
 		return writeln!(out).map_err(io_message);
 	}
-	let position_name = if options.print_bytes { "byte" } else { "char" };
+	let position_name = if options.print_bytes || options.says_byte { "byte" } else { "char" };
 	write!(
 		out,
 		"{} {} differ: {position_name} {byte_number}, line {line_number}",

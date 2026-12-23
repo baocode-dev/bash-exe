@@ -1219,7 +1219,6 @@ pub struct Config {
 	pub(crate) size_format: SizeFormat,
 	pub(crate) directory: bool,
 	pub(crate) time: MetadataTimeField,
-	#[cfg(unix)]
 	pub(crate) inode: bool,
 	pub(crate) color: Option<LsColors>,
 	pub(crate) ls_colors: Option<String>,
@@ -1234,6 +1233,8 @@ pub struct Config {
 	// Dir and vdir needs access to this field
 	pub quoting_style: QuotingStyle,
 	pub(crate) locale_quoting: Option<LocaleQuoting>,
+	/// Whether names are read as UTF-8 ([`ctype_is_utf8`](crate::locale::ctype_is_utf8)).
+	pub(crate) utf8: bool,
 	pub(crate) indicator_style: IndicatorStyle,
 	pub(crate) time_format_recent: String, // Time format for recent dates
 	pub(crate) time_format_older: Option<String>, /* Time format for older dates (optional, if not
@@ -2080,7 +2081,6 @@ impl Config {
 			time,
 			color,
 			ls_colors: host.var("LS_COLORS").map(str::to_owned),
-			#[cfg(unix)]
 			inode: options.get_flag(options::INODE),
 			long,
 			file_flags: super::file_flags::SUPPORTED && options.get_flag(options::FILE_FLAGS),
@@ -2090,6 +2090,7 @@ impl Config {
 			width,
 			quoting_style,
 			locale_quoting,
+			utf8: crate::locale::ctype_is_utf8(host),
 			indicator_style,
 			time_format_recent,
 			time_format_older,
@@ -2662,7 +2663,8 @@ use uucore::entries;
 use uucore::libc::{dev_t, major, minor};
 use uucore::{
 	format::human::human_readable,
-	quoting_style::{QuotingStyle, locale_aware_escape_dir_name, locale_aware_escape_name},
+	i18n::UEncoding,
+	quoting_style::{QuotingStyle, escape_dir_name, escape_name},
 	time::system_time_to_sec,
 };
 use jiff::{
@@ -2692,7 +2694,6 @@ pub(crate) struct LongFormat {
 }
 
 pub(crate) struct PaddingCollection {
-	#[cfg(unix)]
 	pub(crate) inode:      usize,
 	pub(crate) link_count: usize,
 	pub(crate) uname:      usize,
@@ -2770,37 +2771,52 @@ pub fn show_dir_name<W: Write>(
 
 fn escape_with_locale<F>(name: &OsStr, config: &Config, fallback: F) -> OsString
 where
-	F: FnOnce(&OsStr, QuotingStyle) -> OsString,
+	F: FnOnce(&OsStr, QuotingStyle, UEncoding) -> OsString,
 {
 	if let Some(locale) = config.locale_quoting {
-		locale_quote(name, locale)
+		locale_quote(name, locale, config.utf8)
 	} else {
-		fallback(name, config.quoting_style)
+		let encoding = if config.utf8 { UEncoding::Utf8 } else { UEncoding::Ascii };
+		fallback(name, config.quoting_style, encoding)
 	}
 }
 
 fn escape_dir_name_with_locale(name: &OsStr, config: &Config) -> OsString {
-	escape_with_locale(name, config, locale_aware_escape_dir_name)
+	escape_with_locale(name, config, escape_dir_name)
 }
 
 fn escape_name_with_locale(name: &OsStr, config: &Config) -> OsString {
-	escape_with_locale(name, config, locale_aware_escape_name)
+	escape_with_locale(name, config, escape_name)
 }
 
-fn locale_quote(name: &OsStr, style: LocaleQuoting) -> OsString {
+fn locale_quote(name: &OsStr, style: LocaleQuoting, utf8: bool) -> OsString {
 	let bytes = os_bytes_lossy(name);
-	let mut quoted = String::with_capacity(name.len() + 2);
-	match style {
-		LocaleQuoting::Single => quoted.push('\''),
-		LocaleQuoting::Double => quoted.push('"'),
+	let mut quoted = String::with_capacity(name.len() + 6);
+	let (open, close) = match (style, utf8) {
+		(_, true) => ('\u{2018}', '\u{2019}'),
+		(LocaleQuoting::Single, _) => ('\'', '\''),
+		(LocaleQuoting::Double, _) => ('"', '"'),
+	};
+	quoted.push(open);
+	for chunk in bytes.utf8_chunks() {
+		for c in chunk.valid().chars() {
+			let mut encoded = [0; 4];
+			match c {
+				'\'' | '"' if utf8 => quoted.push(c),
+				'\u{2019}' if utf8 => quoted.push_str("\\\u{2019}"),
+				_ if utf8 && !c.is_ascii() && !c.is_control() => quoted.push(c),
+				_ => {
+					for &byte in c.encode_utf8(&mut encoded).as_bytes() {
+						push_locale_byte(&mut quoted, byte, style);
+					}
+				},
+			}
+		}
+		for &byte in chunk.invalid() {
+			push_locale_byte(&mut quoted, byte, style);
+		}
 	}
-	for &byte in bytes.as_ref() {
-		push_locale_byte(&mut quoted, byte, style);
-	}
-	match style {
-		LocaleQuoting::Single => quoted.push('\''),
-		LocaleQuoting::Double => quoted.push('"'),
-	}
+	quoted.push(close);
 	OsString::from(quoted)
 }
 
@@ -2950,10 +2966,7 @@ pub fn display_items(
 		let padding_collection = calculate_padding_collection(items, config, state);
 
 		for item in items {
-			#[cfg(unix)]
 			let should_display_leading_info = config.inode || config.alloc_size;
-			#[cfg(not(unix))]
-			let should_display_leading_info = config.alloc_size;
 
 			if should_display_leading_info {
 				display_additional_leading_info(item, &padding_collection, config, &mut state.out)?;
@@ -2982,10 +2995,7 @@ pub fn display_items(
 
 		let mut names_vec = Vec::with_capacity(items.len());
 
-		#[cfg(unix)]
 		let should_display_leading_info = config.inode || config.alloc_size;
-		#[cfg(not(unix))]
-		let should_display_leading_info = config.alloc_size;
 
 		for i in items {
 			let more_info = if should_display_leading_info {
@@ -3137,15 +3147,11 @@ fn display_additional_leading_info(
 	config: &Config,
 	out: &mut impl Write,
 ) -> std::io::Result<()> {
-	#[cfg(unix)]
-	{
-		if config.inode {
-			let inode = padding.inode;
-			if let Some(md) = item.metadata() {
-				write!(out, "{:>inode$} ", display_inode(md))?;
-			} else {
-				write!(out, "{:>inode$} ", '?')?;
-			}
+	if config.inode {
+		let inode = padding.inode;
+		match item.inode() {
+			Some(number) => write!(out, "{number:>inode$} ")?,
+			None => write!(out, "{:>inode$} ", '?')?,
 		}
 	}
 
@@ -3291,9 +3297,9 @@ pub fn display_size(size: u64, config: &Config) -> String {
 ///
 /// This function relies on the following parameters in the provided `&Config`:
 /// * `config.quoting_style` to decide how we will escape `name` using
-///   [`locale_aware_escape_name`].
+///   [`escape_name`].
 /// * `config.inode` decides whether to display inode numbers beside names using
-///   [`display_inode`].
+///   [`PathData::inode`].
 /// * `config.color` decides whether it's going to color `name` using
 ///   [`color_name`].
 /// * `config.indicator_style` to append specific characters to `name` using
@@ -3482,7 +3488,7 @@ fn display_item_name(
 /// This writes to `state.out` a single string of the output of `ls -l`.
 ///
 /// It writes the following keys, in order:
-/// * `inode` ([`display_inode`], config-optional)
+/// * `inode` ([`PathData::inode`], config-optional)
 /// * `permissions` ([`display_permissions`])
 /// * `symlink_count` ([`display_symlink_count`])
 /// * `owner` ([`display_uname`], config-optional)
@@ -3534,7 +3540,7 @@ fn display_item_long(
 		let is_acl_set = has_acl(item);
 		state
 			.display_buf
-			.extend(display_permissions(md, true).as_bytes());
+			.extend(display_permissions(md, &item.fs_path, true).as_bytes());
 		if item.security_context(config).len() > 1 {
 			// GNU `ls` uses a "." character to indicate a file with a security context,
 			// but not other alternate access method.
@@ -3780,7 +3786,7 @@ fn classify_file(path: &PathData) -> Option<char> {
 			}
 		}
 		#[cfg(not(unix))]
-		None
+		path.is_executable_file().then_some('*')
 	}
 }
 
@@ -3922,13 +3928,6 @@ fn display_symlink_count(metadata: &Metadata) -> String {
 }
 
 #[cfg(unix)]
-fn display_inode(metadata: &Metadata) -> impl Display {
-	metadata
-		.ino()
-		.map_or_else(|| "?".to_string(), |ino| ino.to_string())
-}
-
-#[cfg(unix)]
 fn calculate_padding_collection(
 	items: &[PathData],
 	config: &Config,
@@ -3948,13 +3947,8 @@ fn calculate_padding_collection(
 	};
 
 	for item in items {
-		#[cfg(unix)]
 		if config.inode {
-			let inode_len = if let Some(md) = item.metadata() {
-				md.ino().map_or(1, digits)
-			} else {
-				continue;
-			};
+			let inode_len = item.inode().map_or(1, digits);
 			padding_collections.inode = inode_len.max(padding_collections.inode);
 		}
 
@@ -4027,6 +4021,7 @@ fn calculate_padding_collection(
 	state: &mut ListState,
 ) -> PaddingCollection {
 	let mut padding_collections = PaddingCollection {
+		inode:      1,
 		link_count: 1,
 		uname:      1,
 		group:      1,
@@ -4037,6 +4032,11 @@ fn calculate_padding_collection(
 	};
 
 	for item in items {
+		if config.inode {
+			let inode_len = item.inode().map_or(1, |inode| inode.to_string().len());
+			padding_collections.inode = inode_len.max(padding_collections.inode);
+		}
+
 		if config.alloc_size {
 			if let Some(size) = item.metadata().and_then(|md| get_block_size(md, config)) {
 				let block_size_len = display_size(size, config).len();
@@ -4089,7 +4089,7 @@ enum LsError {
 	#[error("{}", match .1.kind() {
 		ErrorKind::NotADirectory => format!("cannot access {}: Not a directory", .0.quote()),
 		ErrorKind::NotFound => format!("cannot access {}: No such file or directory", .0.quote()),
-		ErrorKind::PermissionDenied => match .1.raw_os_error().unwrap_or(1) {
+		ErrorKind::PermissionDenied => match .1.raw_os_error().unwrap_or(13) {
 			1 => format!("cannot access {}: Operation not permitted", .0.quote()),
 			_ => if *.3 {
 				format!("cannot open directory {}: Permission denied", .0.quote())
@@ -4100,7 +4100,7 @@ enum LsError {
 		_ => if 9 == .1.raw_os_error().unwrap_or(1) {
 			format!("cannot open directory {}: Bad file descriptor", .0.quote())
 		} else {
-			format!("unknown io error: {}, '{:?}'", .0.quote(), .1)
+			format!("cannot access {}: {}", .0.quote(), crate::host::strip_errno(.1))
 		},
 	})]
 	IOErrorContext(PathBuf, std::io::Error, bool, bool),
@@ -5120,10 +5120,20 @@ impl<'a> PathData<'a> {
 		self.must_dereference && self.file_type().is_none() && self.metadata().is_none()
 	}
 
-	#[cfg(unix)]
 	fn is_executable_file(&self) -> bool {
 		self.file_type().is_some_and(|ft| ft.is_file())
-			&& self.metadata().is_some_and(file_is_executable)
+			&& self
+				.metadata()
+				.is_some_and(|md| md.mode_at(&self.fs_path) & 0o111 != 0)
+	}
+
+	/// The file's number. A Windows directory listing does not give it: the
+	/// file is asked then.
+	fn inode(&self) -> Option<u64> {
+		self.metadata()?.ino().or_else(|| {
+			let id = self.fs().file_id(&self.fs_path, self.must_dereference);
+			id.ok().map(|id| id.ino())
+		})
 	}
 
 	fn security_context(&self, config: &Config) -> &str {
@@ -5497,8 +5507,9 @@ fn depth_first_list(
 		match raw_entry {
 			Ok(dir_entry) => {
 				if should_display(&dir_entry, config) {
+					let path = pi_vfs::join_path(path_data.path(), Path::new(&dir_entry.file_name()));
 					buf.push(PathData::new(
-						pi_vfs::join_path(path_data.path(), Path::new(&dir_entry.file_name())).into(),
+						crate::host::forward_slash_display(&path).unwrap_or(path).into(),
 						Some(dir_entry),
 						None,
 						config,
@@ -5618,41 +5629,20 @@ fn write_total<W: Write>(
 
 /// Allocated size shown by `-s` and `total`; `None` when the provider does
 /// not report block counts.
-#[allow(unused_variables)]
 fn get_block_size(md: &Metadata, config: &Config) -> Option<u64> {
-	/* GNU ls will display sizes in terms of block size
-		md.len() will differ from this value when the file has some holes
-	*/
-	#[cfg(unix)]
-	{
-		use uucore::format::human::SizeFormat;
+	use uucore::format::human::SizeFormat;
 
-		let raw_blocks = if md.file_type().is_char_device() || md.file_type().is_block_device() {
-			0u64
-		} else {
-			md.blocks()? * 512
-		};
-		Some(match config.size_format {
-			SizeFormat::Binary | SizeFormat::Decimal => raw_blocks,
-			SizeFormat::Bytes => raw_blocks / config.block_size,
-		})
-	}
-	#[cfg(not(unix))]
-	{
-		// no way to get block size for windows, fall-back to file size
-		Some(md.len())
-	}
-}
-
-#[cfg(unix)]
-fn file_is_executable(md: &Metadata) -> bool {
-	// Mode always returns u32, but the flags might not be, based on the platform
-	// e.g. linux has u32, mac has u16.
-	// S_IXUSR -> user has execute permission
-	// S_IXGRP -> group has execute permission
-	// S_IXOTH -> other users have execute permission
-	#[allow(clippy::unnecessary_cast)]
-	return md.mode() & ((S_IXUSR | S_IXGRP | S_IXOTH) as u32) != 0;
+	// GNU ls shows what is allocated: less than the length for a file with
+	// holes.
+	let raw_blocks = if md.file_type().is_char_device() || md.file_type().is_block_device() {
+		0u64
+	} else {
+		md.blocks()? * 512
+	};
+	Some(match config.size_format {
+		SizeFormat::Binary | SizeFormat::Decimal => raw_blocks,
+		SizeFormat::Bytes => raw_blocks / config.block_size,
+	})
 }
 
 /// This returns the `SELinux` security context as UTF8 `String`.
@@ -5816,6 +5806,27 @@ mod integration_tests {
 		let ls = Ls::try_parse_from(["ls"]).unwrap();
 		assert_eq!(ls.run(&mut host), 0);
 		assert!(capture.err().contains("Ignoring invalid value of environment variable"));
+	}
+
+	#[test]
+	fn names_are_read_in_the_shells_character_set() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("目录"), "").unwrap();
+		let octal = r"\347\233\256\345\275\225";
+		for (locale, option, expected) in [
+			("C.UTF-8", "-b", "目录"),
+			("zh_CN.UTF-8", "-Q", "\"目录\""),
+			("en_US.UTF-8", "--quoting-style=locale", "\u{2018}目录\u{2019}"),
+			("C", "-b", octal),
+			// None named: Windows' names are UTF-8.
+			("", "-b", if cfg!(windows) { "目录" } else { octal }),
+		] {
+			let (mut host, capture) = Host::for_test("ls", "", dir.path());
+			host.set_test_var("LC_ALL", locale);
+			host.set_test_var("LANG", "");
+			assert_eq!(Ls::try_parse_from(["ls", option]).unwrap().run(&mut host), 0);
+			assert_eq!(capture.out(), format!("{expected}\n"), "{locale} {option}");
+		}
 	}
 
 	#[test]

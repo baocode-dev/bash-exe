@@ -442,6 +442,13 @@ pub mod matchers {
 				if pi_vfs::is_virtual_path(&self.path) {
 					return pi_vfs::file_name(&self.path).unwrap_or(Cow::Borrowed(self.path.as_os_str()));
 				}
+				// A starting point has the name it was given: `.`, `..`, `/`.
+				if self.depth == 0 {
+					let given = self.display_path().as_os_str().as_encoded_bytes();
+					let name = pi_vfs::posix::basename(given);
+					// SAFETY: a part of an `OsStr` between ASCII separators.
+					return Cow::Borrowed(unsafe { OsStr::from_encoded_bytes_unchecked(name) });
+				}
 				// The name after the last `/`, unless that is empty, `.` or `..`,
 				// which the components below resolve.
 				#[cfg(unix)]
@@ -1999,10 +2006,6 @@ pub mod matchers {
 		// license that can be found in the LICENSE file or at
 		// https://opensource.org/licenses/MIT.
 
-		//! find's permission matching uses a very unix-centric approach, that would
-		//! be tricky to both implement and use on a windows platform. So we don't
-		//! even try.
-
 		use std::{error::Error, io::Write};
 
 		#[cfg(unix)]
@@ -2011,7 +2014,6 @@ pub mod matchers {
 		use super::{Matcher, MatcherIO, WalkEntry};
 
 		#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-		#[cfg(unix)]
 		pub enum ComparisonType {
 			/// mode bits have to match exactly
 			Exact,
@@ -2022,7 +2024,6 @@ pub mod matchers {
 			AnyOf,
 		}
 
-		#[cfg(unix)]
 		impl ComparisonType {
 			fn mode_bits_match(self, pattern: u32, value: u32) -> bool {
 				match self {
@@ -2033,9 +2034,10 @@ pub mod matchers {
 			}
 		}
 
-		#[cfg(unix)]
 		mod parsing {
-			use super::{ComparisonType, Error, parse_numeric, parse_symbolic};
+			use super::{ComparisonType, Error};
+			#[cfg(unix)]
+			use super::{parse_numeric, parse_symbolic};
 
 			pub fn split_comparison_type(pattern: &str) -> (ComparisonType, &str) {
 				let mut chars = pattern.chars();
@@ -2049,6 +2051,13 @@ pub mod matchers {
 				}
 			}
 
+			#[cfg(windows)]
+			pub fn parse_mode(pattern: &str, for_dir: bool) -> Result<u32, Box<dyn Error>> {
+				crate::mode_bits::apply(pattern, 0, for_dir)
+					.ok_or_else(|| format!("invalid mode '{pattern}'").into())
+			}
+
+			#[cfg(unix)]
 			pub fn parse_mode(pattern: &str, for_dir: bool) -> Result<u32, Box<dyn Error>> {
 				let mode = if pattern.contains(|c: char| c.is_ascii_digit()) {
 					parse_numeric(0, pattern, for_dir)?
@@ -2063,7 +2072,6 @@ pub mod matchers {
 			}
 		}
 
-		#[cfg(unix)]
 		#[derive(Debug)]
 		pub struct PermMatcher {
 			comparison_type: ComparisonType,
@@ -2071,12 +2079,8 @@ pub mod matchers {
 			dir_pattern:     u32,
 		}
 
-		#[cfg(not(unix))]
-		pub struct PermMatcher {}
-
 		impl PermMatcher {
-			#[cfg(unix)]
-			fn check(&self, metadata: &pi_vfs::Metadata) -> bool {
+				fn check(&self, metadata: &pi_vfs::Metadata, path: &std::path::Path) -> bool {
 				let pattern = if metadata.is_dir() {
 					self.dir_pattern
 				} else {
@@ -2084,34 +2088,26 @@ pub mod matchers {
 				};
 				self
 					.comparison_type
-					.mode_bits_match(pattern, metadata.permissions().mode())
+					.mode_bits_match(pattern, metadata.mode_at(path))
 			}
 
-			#[cfg(unix)]
-			pub fn new(pattern: &str) -> Result<Self, Box<dyn Error>> {
+				pub fn new(pattern: &str) -> Result<Self, Box<dyn Error>> {
 				let (comparison_type, pattern) = parsing::split_comparison_type(pattern);
 				let file_pattern = parsing::parse_mode(pattern, false)?;
 				let dir_pattern = parsing::parse_mode(pattern, true)?;
 				Ok(Self { comparison_type, file_pattern, dir_pattern })
 			}
-
-			#[cfg(not(unix))]
-			pub fn new(_dummy_pattern: &str) -> Result<PermMatcher, Box<dyn Error>> {
-				Err(From::from("Permission matching is not available on this platform"))
-			}
 		}
 
 		#[async_trait::async_trait]
 		impl Matcher for PermMatcher {
-			#[cfg(unix)]
-			fn eval_pure(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> Option<bool> {
-				file_info.cached_metadata().map(|metadata| self.check(metadata))
+				fn eval_pure(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> Option<bool> {
+				file_info.cached_metadata().map(|metadata| self.check(metadata, file_info.path()))
 			}
 
-			#[cfg(unix)]
-			async fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
+				async fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
 				match file_info.metadata().await {
-					Ok(metadata) => self.check(metadata),
+					Ok(metadata) => self.check(metadata, file_info.path()),
 					Err(e) => {
 						let _ = writeln!(
 							&mut matcher_io.host().stderr,
@@ -2122,12 +2118,6 @@ pub mod matchers {
 						false
 					},
 				}
-			}
-
-			#[cfg(not(unix))]
-			async fn matches(&self, _dummy_file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
-				let _ = writeln!(&mut matcher_io.host().stderr, "Permission matching not available on this platform!");
-				return false;
 			}
 		}
 	}
@@ -2713,10 +2703,10 @@ pub mod matchers {
 					.to_string_lossy(),
 
 				FormatDirective::Permissions(PermissionsFormat::Symbolic) => {
-					crate::fsmeta::display_permissions(meta()?, true).into()
+					crate::fsmeta::display_permissions(meta()?, file_info.path(), true).into()
 				},
 				FormatDirective::Permissions(PermissionsFormat::Octal) => {
-					format!("{:>03o}", meta()?.mode() & 0o777).into()
+					format!("{:>03o}", meta()?.mode_at(file_info.path()) & 0o777).into()
 				},
 
 				FormatDirective::Size => meta()?.len().to_string().into(),
@@ -3257,7 +3247,6 @@ pub mod matchers {
 			}
 		}
 	}
-	#[cfg(unix)]
 	mod stat {
 		// Copyright 2022 Tavian Barnes
 		//
@@ -3904,7 +3893,6 @@ pub mod matchers {
 	use fs::FileSystemMatcher;
 	use ls::Ls;
 
-	#[cfg(unix)]
 	use self::stat::{InodeMatcher, LinksMatcher};
 	use self::{
 		access::AccessMatcher,
@@ -4619,7 +4607,6 @@ pub mod matchers {
 						_ => unreachable!("Encountered unexpected value {}", args[arg_index]),
 					}
 				},
-				#[cfg(unix)]
 				"-inum" => {
 					if i >= args.len() - 1 {
 						return Err(From::from(format!("missing argument to {}", args[i])));
@@ -4628,11 +4615,6 @@ pub mod matchers {
 					i += 1;
 					Some(InodeMatcher::new(inum).into_box())
 				},
-				#[cfg(not(unix))]
-				"-inum" => {
-					return Err(From::from("Inode numbers are not available on this platform"));
-				},
-				#[cfg(unix)]
 				"-links" => {
 					if i >= args.len() - 1 {
 						return Err(From::from(format!("missing argument to {}", args[i])));
@@ -4640,10 +4622,6 @@ pub mod matchers {
 					let inum = convert_arg_to_comparable_value(args[i], args[i + 1])?;
 					i += 1;
 					Some(LinksMatcher::new(inum).into_box())
-				},
-				#[cfg(not(unix))]
-				"-links" => {
-					return Err(From::from("Link counts are not available on this platform"));
 				},
 				"-samefile" => {
 					if i >= args.len() - 1 {
@@ -4876,7 +4854,7 @@ pub mod matchers {
 								)
 							}
 						},
-						None => return Err(From::from(format!("Unrecognized flag: '{}'", args[i]))),
+						None => return Err(From::from(format!("unknown predicate '{}'", args[i]))),
 					}
 				},
 			};
@@ -5184,6 +5162,22 @@ fn find_tree_options(config: &Config) -> pi_walker::walk::TreeOptions {
 	}
 }
 
+/// `path` under `root` as `-print` names it: from `operand`, what `root` was
+/// given as.
+fn printed_path(path: &Path, operand: &Path, root: &Path) -> String {
+	let operand = operand.to_string_lossy();
+	let Ok(rest) = path.strip_prefix(root) else {
+		return path.to_string_lossy().into_owned();
+	};
+	if rest.as_os_str().is_empty() {
+		return operand.into_owned();
+	}
+	let rest = rest.to_string_lossy();
+	let rest = if cfg!(windows) { rest.replace('\\', "/") } else { rest.into_owned() };
+	let separator = if operand.ends_with(|ch| ch == '/' || (cfg!(windows) && ch == '\\')) { "" } else { "/" };
+	format!("{operand}{separator}{rest}")
+}
+
 async fn process_dir_walk_request(
 	config: &Config,
 	deps: &dyn Dependencies,
@@ -5201,7 +5195,8 @@ async fn process_dir_walk_request(
 	match pi_walker::walk::Tree::new(&layer, resolved_root, &tree_options).await {
 		Err(pi_walker::walk::WalkError::Root { path, error }) => {
 			ret = 1;
-			let _ = writeln!(host.stderr, "Error: {}: {error}", path.display());
+			let name = printed_path(&path, operand, resolved_root);
+			let _ = writeln!(host.stderr, "find: '{name}': {}", crate::host::strip_errno(&error));
 		},
 		Ok(mut tree) => {
 			let mut pace = host.output_pace();
@@ -5243,7 +5238,8 @@ async fn process_dir_walk_request(
 					},
 					pi_walker::walk::Event::Error(error) => {
 						ret = 1;
-						let _ = writeln!(host.stderr, "Error: {}: {}", error.path.display(), error.error);
+						let name = printed_path(&error.path, operand, resolved_root);
+						let _ = writeln!(host.stderr, "find: '{name}': {}", crate::host::strip_errno(&error.error));
 						let _ = host.flush_output().await;
 					},
 				}
@@ -5391,7 +5387,7 @@ async fn rewrite_bsd_invocation(args: &[&str], host: &mut Host) -> Option<Vec<St
 	let Err(error) = parse_args(args, host).await else {
 		return None;
 	};
-	if !error.to_string().contains("Unrecognized flag: '-E'") {
+	if !error.to_string().contains("unknown predicate '-E'") {
 		return None;
 	}
 
@@ -5468,7 +5464,7 @@ impl AsyncUtility for Find {
 					.lock()
 					.unwrap_or_else(PoisonError::into_inner)
 					.flush();
-				let _ = writeln!(host.stderr, "Error: {error}");
+				let _ = writeln!(host.stderr, "find: {error}");
 				1
 			},
 		};

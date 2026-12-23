@@ -21,7 +21,8 @@ use uucore::{
 	hardware::{HasHardwareFeatures as _, SimdPolicy},
 	line_ending::LineEnding,
 	os_str_from_bytes,
-	quoting_style::{QuotingStyle, locale_aware_escape_name},
+	i18n::UEncoding,
+	quoting_style::{QuotingStyle, escape_name},
 	read_os_string_lines,
 	sum::{self, Blake2b, Blake3, DigestOutput},
 };
@@ -1433,6 +1434,11 @@ fn get_raw_expected_digest(checksum: &str, bit_len_hint: Option<usize>) -> Optio
 	forgiving_base64_decode(checksum.as_bytes()).filter(|raw| checks_hint(raw.len()))
 }
 
+/// `name` as messages show it: quoted where the shell would need it.
+fn shown_name(name: &OsStr) -> OsString {
+	escape_name(name, QuotingStyle::SHELL_ESCAPE, UEncoding::Utf8)
+}
+
 /// Returns a reader that reads from the specified file, or from stdin if
 /// `filename_to_check` is "-".
 fn get_file_to_check<'a>(
@@ -1449,7 +1455,7 @@ fn get_file_to_check<'a>(
 	match host.fs().open(host.resolve(filename)) {
 		Ok(file) => {
 			if file.metadata().map_err(|_| LineCheckError::CantOpenFile)?.is_dir() {
-				let escaped = locale_aware_escape_name(filename, QuotingStyle::SHELL_ESCAPE);
+				let escaped = shown_name(filename);
 				host.error(format!("{}: Is a directory", escaped.display()), 1);
 				write_file_report(
 					&mut host.stdout,
@@ -1465,7 +1471,7 @@ fn get_file_to_check<'a>(
 		},
 		Err(error) => {
 			if !opts.ignore_missing {
-				let escaped = locale_aware_escape_name(filename, QuotingStyle::SHELL_ESCAPE);
+				let escaped = shown_name(filename);
 				host.error(format!("{}: {error}", escaped.display()), 1);
 				write_file_report(
 					&mut host.stdout,
@@ -1574,10 +1580,7 @@ fn compute_and_check_digest_from_file(
 		Ok((result, _)) => result,
 		Err(error) => {
 			drop(file_reader);
-			let escaped = locale_aware_escape_name(
-				&real_filename_to_check,
-				QuotingStyle::SHELL_ESCAPE,
-			);
+			let escaped = shown_name(&real_filename_to_check);
 			host.error(format!("{}: {error}", escaped.display()), 1);
 			write_file_report(
 				&mut host.stdout,

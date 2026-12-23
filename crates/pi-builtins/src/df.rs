@@ -645,10 +645,6 @@ fn is_absolute(path: &OsStr) -> bool {
 	Path::new(path).is_absolute()
 }
 
-fn is_separator(byte: u8) -> bool {
-	byte == b'/' || (cfg!(windows) && byte == b'\\')
-}
-
 /// GNU `has_uuid_suffix`.
 fn has_uuid_suffix(name: &str) -> bool {
 	let bytes = name.as_bytes();
@@ -1406,7 +1402,7 @@ impl DfState {
 				if best_len <= len
 					&& len <= canonical.len()
 					&& (len == 1
-						|| ((len == canonical.len() || is_separator(canonical[len]))
+						|| ((len == canonical.len() || pi_vfs::posix::is_separator(canonical[len]))
 							&& canonical[..len] == dir[..]))
 				{
 					best = Some(index);

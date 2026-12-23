@@ -27,6 +27,10 @@ pub(super) enum Special {
 	Convfmt,
 	Ofmt,
 	Argc,
+	Ignorecase,
+	Fpat,
+	Fieldwidths,
+	Rt,
 }
 
 impl Special {
@@ -46,6 +50,10 @@ impl Special {
 			"CONVFMT" => Self::Convfmt,
 			"OFMT" => Self::Ofmt,
 			"ARGC" => Self::Argc,
+			"IGNORECASE" => Self::Ignorecase,
+			"FPAT" => Self::Fpat,
+			"FIELDWIDTHS" => Self::Fieldwidths,
+			"RT" => Self::Rt,
 			_ => return None,
 		})
 	}
@@ -161,6 +169,8 @@ pub(super) enum Expr {
 	Call(Func, Vec<Expr>),
 	/// `split(s, array[, sep])`.
 	Split(Box<Expr>, ArrayRef, Option<Box<Expr>>),
+	/// A gawk function that is given arrays: its other arguments, then those.
+	ArrayCall(Func, Vec<Expr>, Vec<ArrayRef>),
 	/// `length(array)` (after resolution).
 	LengthArray(ArrayRef),
 	UserCall { name: Rc<str>, pos: Pos, func: usize, args: Vec<Expr> },
@@ -188,6 +198,8 @@ pub(super) enum Stmt {
 	ForIn { var: ScalarRef, array: ArrayRef, body: Stmts },
 	While { cond: Expr, body: Stmts },
 	DoWhile { body: Stmts, cond: Expr },
+	/// Each case's label (`None`: `default`) and statements.
+	Switch { value: Expr, cases: Vec<(Option<Expr>, Stmts)> },
 	Break,
 	Continue,
 	Next,
@@ -229,6 +241,9 @@ pub(super) struct Function {
 
 pub(super) struct Program {
 	pub begin:     Vec<Stmts>,
+	/// Run before the first record of each input file, and after its last.
+	pub begin_file: Vec<Stmts>,
+	pub end_file:  Vec<Stmts>,
 	pub actions:   Vec<Action>,
 	pub end:       Vec<Stmts>,
 	pub functions: Vec<Function>,

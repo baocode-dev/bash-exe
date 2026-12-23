@@ -733,7 +733,7 @@ impl Inputs {
 		match self.current.as_mut() {
 			Some(Source::Stdin) => host.stdin.read(dst),
 			Some(Source::File(file)) => file.read(dst),
-			Some(Source::Dir) => Err(io::Error::from_raw_os_error(libc::EISDIR)),
+			Some(Source::Dir) => Err(pi_vfs::is_a_directory()),
 			None => Ok(0),
 		}
 	}

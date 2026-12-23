@@ -3,7 +3,7 @@
 //!
 //! Ported from uutils coreutils 0.8.0.
 
-use std::{ffi::OsString, io::Write, path::PathBuf};
+use std::{ffi::OsString, io::Write};
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser};
 use uucore::{display::Quotable, line_ending::LineEnding};
@@ -81,24 +81,11 @@ impl Utility for Basename {
 fn basename(fullname: &OsString, suffix: &OsString) -> Option<Vec<u8>> {
 	let fullname_bytes = os_bytes(fullname)?;
 
-	// `a/.` names the directory `a`, whose basename is `.`.
-	if fullname_bytes.ends_with(b"/.") {
-		return Some(b".".into());
-	}
-
-	let path = PathBuf::from(fullname);
-	let Some(last) = path.components().next_back() else {
-		return Some(Vec::new());
-	};
-
-	let name = last.as_os_str();
-	let name_bytes = os_bytes(name)?;
+	let name = pi_vfs::posix::basename(fullname_bytes);
 	// Stripping the whole component would leave nothing, so GNU keeps it.
-	if name == suffix.as_os_str() {
-		return Some(name_bytes.into());
-	}
 	let suffix_bytes = os_bytes(suffix)?;
-	Some(name_bytes.strip_suffix(suffix_bytes).unwrap_or(name_bytes).into())
+	let stripped = name.strip_suffix(suffix_bytes).filter(|rest| !rest.is_empty());
+	Some(stripped.unwrap_or(name).into())
 }
 
 /// The `basename` argument model.
