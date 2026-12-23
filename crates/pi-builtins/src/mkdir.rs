@@ -102,7 +102,7 @@ fn normalized_io_message(error: &io::Error) -> String {
 		AddrInUse => "Address in use".into(),
 		AddrNotAvailable => "Address not available".into(),
 		BrokenPipe => "Broken pipe".into(),
-		AlreadyExists => "Already exists".into(),
+		AlreadyExists => "File exists".into(),
 		WouldBlock => "Would block".into(),
 		InvalidInput => "Invalid input".into(),
 		InvalidData => "Invalid data".into(),
@@ -291,7 +291,7 @@ fn create_dir(
 ) -> Result<(), MkdirError> {
 	if !config.recursive {
 		if host.fs().exists(host.resolve(path)) {
-			return Err(MkdirError::Message(format!("{}: File exists", path.maybe_quote())));
+			return Err(MkdirError::Message(format!("cannot create directory {}: File exists", path.quote())));
 		}
 		return create_single_dir(path, is_parent, config, host);
 	}
@@ -397,7 +397,9 @@ fn create_single_dir(
 			}
 			Ok(())
 		},
-		Err(source) => Err(MkdirError::io(source)),
+		Err(source) => {
+			Err(MkdirError::Io { context: Some(format!("cannot create directory {}", path.quote())), source })
+		},
 	}
 }
 
@@ -436,7 +438,7 @@ mod tests {
 		std::fs::create_dir(cwd.path().join("exists")).unwrap();
 		let (code, capture) = run_util::<Mkdir>(&["exists", "created"], "", cwd.path());
 		assert_eq!(code, 1);
-		assert_eq!(capture.err(), "mkdir: exists: File exists\n");
+		assert_eq!(capture.err(), "mkdir: cannot create directory 'exists': File exists\n");
 		assert!(cwd.path().join("created").is_dir());
 	}
 

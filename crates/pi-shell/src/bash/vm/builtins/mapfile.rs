@@ -36,6 +36,8 @@ struct Spec<'a> {
 	quantum:  u64,
 	clear:    bool,
 	chop:     bool,
+	/// A line's `\r\n` is a line end ([`super::io::lines_end_with_crlf`]).
+	crlf:     bool,
 	callback: Option<&'a [u8]>,
 }
 
@@ -46,6 +48,9 @@ impl Spec<'_> {
 		let mut line = line;
 		if self.chop && line.last() == Some(&self.delim) {
 			line = &line[..line.len() - 1];
+			if self.crlf && self.delim == b'\n' {
+				line = pi_vfs::posix::chop_cr(line);
+			}
 		}
 		if let Some(nul) = line.iter().position(|&b| b == 0) {
 			line = &line[..nul];
@@ -83,6 +88,7 @@ pub fn mapfile(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		quantum:  DEFAULT_QUANTUM,
 		clear:    true,
 		chop:     false,
+		crlf:     false,
 		callback: None,
 	};
 	for (flag, _, arg) in &o.flags {
@@ -144,6 +150,7 @@ pub fn mapfile(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		ctx.err(Diag::InvalidIdent { name: name.into() });
 		return done(1);
 	}
+	spec.crlf = super::io::lines_end_with_crlf(ctx, spec.fd);
 	// The runs after the first follow callbacks ([`Ctx::resumed`]).
 	let run = u64::from(ctx.resumed);
 	let mut strip = false;

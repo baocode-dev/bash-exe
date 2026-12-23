@@ -45,6 +45,15 @@ fn first_set<R>(
 	Ok(None)
 }
 
+/// The character set when no variable names one: on Windows UTF-8, which file
+/// names, arguments and the environment reach the shell in (the MSYS2 runtime's
+/// default is `C.UTF-8` too); the C locale's bytes elsewhere.
+const DEFAULT_CHARSET: Charset = if cfg!(windows) {
+	Charset::Utf8
+} else {
+	Charset::Bytes
+};
+
 /// The variables [`charset`] reads, in precedence order.
 const CTYPE_VARS: [&[u8]; 3] = [b"LC_ALL", b"LC_CTYPE", b"LANG"];
 
@@ -81,7 +90,7 @@ pub fn charset_root(
 	{
 		return Ok(cs);
 	}
-	let cs = first_set(root, store, vp, CTYPE_VARS, charset_of)?.unwrap_or(Charset::Bytes);
+	let cs = first_set(root, store, vp, CTYPE_VARS, charset_of)?.unwrap_or(DEFAULT_CHARSET);
 	if let Some(token) = token {
 		root.charset = Some((token, cs));
 	}

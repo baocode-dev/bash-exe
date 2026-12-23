@@ -38,9 +38,11 @@ mod error;
 mod file;
 mod fs;
 mod metadata;
+pub mod names;
 mod native;
 mod options;
 mod path;
+pub mod posix;
 mod provider;
 mod runtime;
 mod types;
@@ -63,8 +65,8 @@ pub use options::{
 };
 pub use path::{
 	absolute_path, child_path, decode_segment, encode_segment, file_name, is_virtual_path,
-	join_path, msys_drive, normalize_lexically, parent_path, path_list, relative_path,
-	url_scheme, windows_path_entry, with_file_name,
+	join_path, msys_drive, normalize_lexically, parent_path, path_list, relative_path, url_scheme,
+	windows_path_entry, with_file_name,
 };
 pub use provider::FileSystem;
 pub use types::{FileId, FileKind, FileTime, FileType, NodeKind, Permissions, StatFs, SymlinkKind};

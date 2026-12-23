@@ -183,10 +183,11 @@ fn short_temp_fixture()
 }
 
 /// Runs `cd "$TEMP"` and asserts the shell cwd, `PWD`, and every temp var
-/// share the long spelling `expected`.
+/// share the long spelling `expected`: `PWD` with `/`, the temp vars as
+/// Windows programs are given them.
 #[cfg(windows)]
 async fn assert_cd_temp_matches_pwd(shell: &mut ShellSessionCore, expected: &std::path::Path) {
-	let expected_str = expected.to_string_lossy().into_owned();
+	let native = expected.to_string_lossy();
 	let result = shell
 		.run_test("cd \"$TEMP\"", &TestStdio::null())
 		.await
@@ -200,7 +201,12 @@ async fn assert_cd_temp_matches_pwd(shell: &mut ShellSessionCore, expected: &std
 			.await
 			.expect("read shell variable");
 		assert_eq!(exit_code(&result), 0, "{key}");
-		assert_eq!(read_capture(&output), expected_str, "{key}");
+		let expected = if key == "PWD" {
+			native.replace('\\', "/")
+		} else {
+			native.clone().into_owned()
+		};
+		assert_eq!(read_capture(&output), expected, "{key}");
 	}
 }
 

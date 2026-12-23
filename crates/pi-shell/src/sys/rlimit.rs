@@ -87,9 +87,10 @@ pub fn get(r: Rlimit) -> io::Result<(Option<u64>, Option<u64>)> {
 		Ok((from_raw(lim.rlim_cur), from_raw(lim.rlim_max)))
 	}
 	#[cfg(not(unix))]
-	{
-		let _ = r;
-		Err(io::ErrorKind::Unsupported.into())
+	match r {
+		// Asked by build scripts; Windows sets no limit on them.
+		Rlimit::Core | Rlimit::Nofile | Rlimit::Stack => Ok((None, None)),
+		_ => Err(io::ErrorKind::Unsupported.into()),
 	}
 }
 

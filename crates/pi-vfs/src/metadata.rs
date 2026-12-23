@@ -240,8 +240,13 @@ impl Metadata {
 	}
 
 	#[allow(clippy::len_without_is_empty, reason = "mirrors std::fs::Metadata::len")]
+	///
+	/// A Windows folder has none: what the system reports, 0 or 4096, follows
+	/// from how NTFS happens to store its index.
 	pub fn len(&self) -> u64 {
 		match &self.repr {
+			#[cfg(windows)]
+			Repr::Native(native) if native.meta.is_dir() => 0,
 			Repr::Native(native) => native.meta.len(),
 			Repr::Virtual(meta) => meta.len,
 		}
@@ -259,16 +264,32 @@ impl Metadata {
 		}
 	}
 
-	/// `st_mode`: type bits plus permission bits. Windows host objects report
-	/// `0o555`/`0o777` from the read-only attribute.
+	/// [`Metadata::mode`] of the object at `path`: on Windows a host file's
+	/// attributes do not say whether it runs, its name and content do.
+	pub fn mode_at(&self, path: &std::path::Path) -> u32 {
+		#[cfg(windows)]
+		if matches!(self.repr, Repr::Native(_))
+			&& self.file_type().is_file()
+			&& crate::posix::is_program(path)
+		{
+			return self.mode() | 0o111;
+		}
+		let _ = path;
+		self.mode()
+	}
+
+	/// `st_mode`: type bits plus permission bits, for Windows host objects
+	/// those of [`crate::posix::permission_bits`].
 	pub fn mode(&self) -> u32 {
 		match &self.repr {
 			#[cfg(unix)]
 			Repr::Native(native) => std::os::unix::fs::MetadataExt::mode(&native.meta),
 			#[cfg(not(unix))]
 			Repr::Native(native) => {
-				let kind = FileType::from(native.meta.file_type()).mode_bits();
-				kind | Permissions::from(native.meta.permissions()).mode()
+				let kind = FileType::from(native.meta.file_type());
+				let readonly = native.meta.permissions().readonly();
+				kind.mode_bits()
+					| crate::posix::permission_bits(kind.is_dir(), kind.is_symlink(), readonly, false)
 			},
 			Repr::Virtual(meta) => meta.file_type.mode_bits() | meta.permissions.mode(),
 		}
@@ -393,7 +414,7 @@ impl Metadata {
 			#[cfg(unix)]
 			Repr::Native(native) => Some(std::os::unix::fs::MetadataExt::blksize(&native.meta)),
 			#[cfg(not(unix))]
-			Repr::Native(_) => None,
+			Repr::Native(_) => Some(4096),
 			Repr::Virtual(meta) => meta.blksize,
 		}
 	}
@@ -404,8 +425,14 @@ impl Metadata {
 		match &self.repr {
 			#[cfg(unix)]
 			Repr::Native(native) => Some(std::os::unix::fs::MetadataExt::blocks(&native.meta)),
+			// What the size takes in NTFS's 4 KiB clusters; asking for the
+			// allocation itself would open every file listed.
 			#[cfg(not(unix))]
-			Repr::Native(_) => None,
+			Repr::Native(native) => Some(if native.meta.is_file() {
+				native.meta.len().div_ceil(4096) * 8
+			} else {
+				0
+			}),
 			Repr::Virtual(meta) => meta.blocks,
 		}
 	}

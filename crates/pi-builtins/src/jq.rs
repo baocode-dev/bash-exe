@@ -1107,7 +1107,15 @@ mod read {
 	/// truncation of a mapped file would SIGBUS the whole host.
 	pub fn load_file(fs: &BlockingFs, path: &Path) -> io::Result<Vec<u8>> {
 		let mut bytes = Vec::new();
-		fs.open(path)?.read_to_end(&mut bytes)?;
+		// Windows refuses to open a directory, where Unix fails its reads.
+		let mut file = fs.open(path).map_err(|error| {
+			if error.kind() == io::ErrorKind::PermissionDenied && fs.is_dir(path) {
+				pi_vfs::is_a_directory()
+			} else {
+				error
+			}
+		})?;
+		file.read_to_end(&mut bytes)?;
 		Ok(bytes)
 	}
 

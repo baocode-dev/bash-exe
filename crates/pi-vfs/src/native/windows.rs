@@ -5,31 +5,35 @@ use std::{
 	fs, io,
 	os::windows::{
 		ffi::{OsStrExt, OsStringExt},
-		fs::OpenOptionsExt,
+		fs::{FileTypeExt, OpenOptionsExt},
 		io::{AsRawHandle, IntoRawHandle},
 	},
 	path::{Path, PathBuf},
-	sync::LazyLock,
 	time::SystemTime,
 };
 
 use windows_sys::Win32::{
 	Foundation::{
-		CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANT_ACCESS_FILE, ERROR_SHARING_VIOLATION,
-		GetLastError, HANDLE, MAX_PATH, NO_ERROR,
+		CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANT_ACCESS_FILE, ERROR_INVALID_FUNCTION,
+		ERROR_SHARING_VIOLATION, GetLastError, HANDLE, MAX_PATH, NO_ERROR,
 	},
 	Storage::FileSystem::{
-		BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-		FILE_NAME_NORMALIZED, FILE_WRITE_ATTRIBUTES, GetCompressedFileSizeW, GetDiskFreeSpaceExW,
-		GetDiskFreeSpaceW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-		GetVolumeInformationW, GetVolumePathNameW, INVALID_FILE_SIZE, VOLUME_NAME_DOS,
+		BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_FLAG_DELETE,
+		FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+		FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+		FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED,
+		FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx,
+		GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileInformationByHandle,
+		GetFinalPathNameByHandleW, GetVolumeInformationW, GetVolumePathNameW, INVALID_FILE_SIZE,
+		SetFileInformationByHandle, VOLUME_NAME_DOS,
 	},
 };
 
 use crate::{
 	error::{permission_denied, unsupported},
 	metadata::Metadata,
-	types::{FileId, FileTime, NodeKind, Permissions, StatFs, SymlinkKind},
+	names,
+	types::{FileId, FileKind, FileTime, FileType, NodeKind, Permissions, StatFs, SymlinkKind},
 };
 
 /// Identity fields std does not expose for a Windows path stat.
@@ -104,6 +108,61 @@ pub(crate) fn symlink(target: &Path, link: &Path, kind: SymlinkKind) -> io::Resu
 	}
 }
 
+/// Removes the file or the link at `path`, as `unlink` does.
+///
+/// Windows makes a link to a directory (a symbolic link or a junction) a
+/// directory itself, which `DeleteFileW`, and so [`fs::remove_file`],
+/// refuses whatever it points to.
+pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+	fs::remove_file(path).or_else(|error| {
+		if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+			&& let Some(link) = open_directory_link(path)
+		{
+			delete(&link)
+		} else {
+			Err(error)
+		}
+	})
+}
+
+/// The link to a directory at `path` itself, opened to be deleted; `None`
+/// for anything else, a directory above all.
+fn open_directory_link(path: &Path) -> Option<fs::File> {
+	let file = fs::OpenOptions::new()
+		.access_mode(DELETE | FILE_READ_ATTRIBUTES)
+		.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+		.open(path)
+		.ok()?;
+	let is_link = file.metadata().ok()?.file_type().is_symlink_dir();
+	is_link.then_some(file)
+}
+
+/// Deletes what `file` has open: its name is gone once this and `file` are
+/// done. A read-only attribute does not protect it, as on Unix, where the
+/// folder's permissions decide.
+fn delete(file: &fs::File) -> io::Result<()> {
+	fn set<T>(file: &fs::File, class: FILE_INFO_BY_HANDLE_CLASS, info: &T) -> io::Result<()> {
+		// SAFETY: a live handle, and `info` is the struct `class` names, read
+		// for its size.
+		cvt(unsafe {
+			SetFileInformationByHandle(
+				file.as_raw_handle(),
+				class,
+				std::ptr::from_ref(info).cast(),
+				size_of::<T>() as u32,
+			)
+		})
+	}
+
+	set(file, FileDispositionInfoEx, &FILE_DISPOSITION_INFO_EX {
+		Flags: FILE_DISPOSITION_FLAG_DELETE
+			| FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+			| FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+	})
+	// Older versions of Windows and some file servers know only this one.
+	.or_else(|_| set(file, FileDispositionInfo, &FILE_DISPOSITION_INFO { DeleteFile: true }))
+}
+
 pub(crate) fn set_permissions(path: &Path, permissions: Permissions) -> io::Result<()> {
 	let mut native = fs::metadata(path)?.permissions();
 	native.set_readonly(permissions.readonly());
@@ -156,25 +215,9 @@ pub(crate) fn chown(
 	Err(unsupported("chown"))
 }
 
-static PATHEXT: LazyLock<Vec<String>> = LazyLock::new(|| {
-	let parsed: Vec<String> = std::env::var_os("PATHEXT").map_or_default(|value| {
-		value
-			.to_string_lossy()
-			.split(';')
-			.map(|entry| entry.trim().trim_start_matches('.').to_ascii_lowercase())
-			.filter(|entry| !entry.is_empty())
-			.collect()
-	});
-	if parsed.is_empty() {
-		["com", "exe", "bat", "cmd"].map(str::to_owned).to_vec()
-	} else {
-		parsed
-	}
-});
-
 /// Windows has no `access(2)`: readability/writability are probed by opening
-/// (honouring ACLs and the read-only attribute) and executability follows
-/// `PATHEXT`, matching the shell's historical Windows test operators.
+/// (honouring ACLs and the read-only attribute), executability is
+/// [`crate::posix::is_program`].
 pub(crate) fn access(path: &Path, read: bool, write: bool, execute: bool) -> io::Result<()> {
 	let meta = fs::metadata(path)?;
 	if meta.is_dir() {
@@ -189,15 +232,8 @@ pub(crate) fn access(path: &Path, read: bool, write: bool, execute: bool) -> io:
 	if write {
 		fs::OpenOptions::new().write(true).open(path)?;
 	}
-	if execute {
-		let executable = path.extension().is_some_and(|ext| {
-			PATHEXT
-				.iter()
-				.any(|known| ext.eq_ignore_ascii_case(known.as_str()))
-		});
-		if !executable {
-			return Err(permission_denied());
-		}
+	if execute && !crate::posix::is_program(path) {
+		return Err(permission_denied());
 	}
 	Ok(())
 }
@@ -233,10 +269,37 @@ pub(crate) fn allocated_size(path: &Path) -> io::Result<u64> {
 /// Host metadata plus handle identity; non-disk handles (pipes, consoles)
 /// simply lack the identity fields.
 pub(crate) fn file_metadata(file: &fs::File) -> io::Result<Metadata> {
-	let meta = file.metadata()?;
+	let meta = match file.metadata() {
+		Ok(meta) => meta,
+		// The null device refuses the question.
+		Err(error) if error.raw_os_error() == Some(ERROR_INVALID_FUNCTION as i32) => {
+			return Ok(device_metadata());
+		},
+		Err(error) => return Err(error),
+	};
 	Ok(match handle_info(file) {
 		Ok(info) => Metadata::native_with_handle(meta, info),
 		Err(_) => Metadata::from(meta),
+	})
+}
+
+/// The metadata of a device, which has no attributes to ask for.
+fn device_metadata() -> Metadata {
+	Metadata::new(FileType::from_kind(FileKind::CharDevice), 0, Permissions::from_mode(0o666))
+}
+
+/// What `path` names: the file, or the device where there is no file of that
+/// name (`nul`).
+pub(crate) fn named_metadata(path: &Path, follow: bool) -> io::Result<Metadata> {
+	if names::is_null_device(path) {
+		return Ok(device_metadata());
+	}
+	path_metadata(&names::file(path), follow).or_else(|error| {
+		if error.kind() == io::ErrorKind::NotFound && names::is_device(path) {
+			Ok(device_metadata())
+		} else {
+			Err(error)
+		}
 	})
 }
 
@@ -247,7 +310,7 @@ pub(crate) fn file_metadata(file: &fs::File) -> io::Result<Metadata> {
 /// attribute-query handle so a rename between separate path lookups cannot
 /// combine two different objects. Objects that cannot be opened for identity
 /// queries keep path metadata with unknown identity.
-pub(crate) fn path_metadata(path: &Path, follow: bool) -> io::Result<Metadata> {
+fn path_metadata(path: &Path, follow: bool) -> io::Result<Metadata> {
 	match open_for_info(path, follow, 0) {
 		Ok(file) => {
 			if let Ok(meta) = file.metadata() {

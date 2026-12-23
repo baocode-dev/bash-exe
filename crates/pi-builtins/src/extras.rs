@@ -26,6 +26,8 @@ use crate::host::{AsyncUtility, Process, Utility, run_async_utility, run_process
 ///
 /// Kinds:
 /// - `utility` / `async_utility`: a [`Utility`] / [`AsyncUtility`].
+/// - `stand_in` / `async_stand_in`: the same, run only when `PATH` has no program
+///   of the name ([`is_stand_in`]).
 /// - `process`: a [`Process`] builtin.
 ///
 /// The predicate is the cargo feature (and platform) gate the module itself
@@ -124,6 +126,61 @@ macro_rules! for_each_extra {
 			process [feature = "util.ps"] "ps" ps::PsCommand;
 			process [feature = "util.sleep"] "sleep" sleep::SleepCommand;
 			process [feature = "util.top"] "top" top::TopCommand;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "bc" stand_in::Bc;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "bunzip2" stand_in::Bunzip2;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "bzcat" stand_in::Bzcat;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "bzip2" stand_in::Bzip2;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "chgrp" stand_in::Chgrp;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "chown" stand_in::Chown;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "clear" stand_in::Clear;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "column" stand_in::Column;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "csplit" stand_in::Csplit;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "dos2unix" stand_in::Dos2unix;
+			async_stand_in [all(feature = "util.stand-ins", any(unix, windows))] "egrep" stand_in::Egrep;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "expr" stand_in::Expr;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "factor" stand_in::Factor;
+			async_stand_in [all(feature = "util.stand-ins", any(unix, windows))] "fgrep" stand_in::Fgrep;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "file" stand_in::FileType;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "fmt" stand_in::Fmt;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "free" stand_in::Free;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "getopt" stand_in::Getopt;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "groups" stand_in::Groups;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "gunzip" stand_in::Gunzip;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "gzip" stand_in::Gzip;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "hexdump" stand_in::Hexdump;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "iconv" stand_in::Iconv;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "install" stand_in::Install;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "join" stand_in::Join;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "killall" stand_in::Killall;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "less" stand_in::Less;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "locale" stand_in::Locale;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "logname" stand_in::Logname;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "nc" stand_in::Nc;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "numfmt" stand_in::Numfmt;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "open" stand_in::OpenFile;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "patch" stand_in::Patch;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "pstree" stand_in::Pstree;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "shred" stand_in::Shred;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "shuf" stand_in::Shuf;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "split" stand_in::Split;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "start" stand_in::Start;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "stty" stand_in::Stty;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "sum" stand_in::Sum;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "sync" stand_in::Sync;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "tput" stand_in::Tput;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "tsort" stand_in::Tsort;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "tty" stand_in::Tty;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "unix2dos" stand_in::Unix2dos;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "unxz" stand_in::Unxz;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "unzip" stand_in::Unzip;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "wget" stand_in::Wget;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "who" stand_in::Who;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "xdg-open" stand_in::XdgOpen;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "xxd" stand_in::Xxd;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "xz" stand_in::Xz;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "xzcat" stand_in::Xzcat;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "zcat" stand_in::Zcat;
+			stand_in [all(feature = "util.stand-ins", any(unix, windows))] "zip" stand_in::Zip;
 		}
 	};
 }
@@ -147,9 +204,10 @@ type RunFn = fn(Invocation) -> BoxFuture<'static, i32>;
 
 /// One row of the table.
 struct Extra {
-	name: &'static str,
-	kind: ExtraKind,
-	run:  RunFn,
+	name:     &'static str,
+	kind:     ExtraKind,
+	run:      RunFn,
+	stand_in: bool,
 }
 
 fn utility<U: Utility>(invocation: Invocation) -> BoxFuture<'static, i32> {
@@ -170,6 +228,7 @@ macro_rules! extra_row {
 			name: $name,
 			kind: ExtraKind::Utility { runs_commands: <$ty as Utility>::RUNS_COMMANDS },
 			run:  utility::<$ty>,
+			stand_in: false,
 		}
 	};
 	(async_utility, $name:literal, $ty:path) => {
@@ -177,10 +236,17 @@ macro_rules! extra_row {
 			name: $name,
 			kind: ExtraKind::Utility { runs_commands: <$ty as AsyncUtility>::RUNS_COMMANDS },
 			run:  async_utility::<$ty>,
+			stand_in: false,
 		}
 	};
 	(process, $name:literal, $ty:path) => {
-		Extra { name: $name, kind: ExtraKind::Process, run: process::<$ty> }
+		Extra { name: $name, kind: ExtraKind::Process, run: process::<$ty>, stand_in: false }
+	};
+	(stand_in, $name:literal, $ty:path) => {
+		Extra { stand_in: true, ..extra_row!(utility, $name, $ty) }
+	};
+	(async_stand_in, $name:literal, $ty:path) => {
+		Extra { stand_in: true, ..extra_row!(async_utility, $name, $ty) }
 	};
 }
 
@@ -213,6 +279,13 @@ pub fn extras() -> impl Iterator<Item = (&'static str, ExtraKind)> {
 #[must_use]
 pub fn kind(name: &str) -> Option<ExtraKind> {
 	find(name).map(|extra| extra.kind)
+}
+
+/// Whether the extra `name` only stands in for a program `PATH` lacks
+/// (`gzip`, `unzip`, `patch`, …): a host looks there first.
+#[must_use]
+pub fn is_stand_in(name: &str) -> bool {
+	find(name).is_some_and(|extra| extra.stand_in)
 }
 
 /// Runs the extra named [`Invocation::name`] to completion, returning its

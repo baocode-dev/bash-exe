@@ -69,14 +69,23 @@ impl OsPipe {
 		self.0.poll_flush(cx)
 	}
 
-	/// Bytes waiting to be read: in the pipe, plus (Windows) those a
-	/// finished read holds for the next [`OsPipe::poll_read`].
+	/// Bytes waiting to be read: in the pipe, plus (Windows) those a read
+	/// took out of it for the next [`OsPipe::poll_read`]. Waits only for a
+	/// read in flight to be called back; none is afterwards.
 	#[cfg_attr(
 		unix,
-		allow(clippy::needless_pass_by_ref_mut, reason = "Windows collects a finished read")
+		allow(clippy::needless_pass_by_ref_mut, reason = "Windows calls its read back")
 	)]
-	pub fn available(&mut self) -> io::Result<usize> {
-		self.0.available()
+	pub fn poll_available(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+		#[cfg(windows)]
+		{
+			self.0.poll_available(cx)
+		}
+		#[cfg(unix)]
+		{
+			let _ = cx;
+			Poll::Ready(self.0.available())
+		}
 	}
 
 	/// Our end of a [`named_pipe`] the child reads, before there is data
@@ -425,9 +434,9 @@ mod imp {
 	use parking_lot::Mutex;
 	use windows_sys::Win32::{
 		Foundation::{
-			ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-			ERROR_PIPE_NOT_CONNECTED, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
-			INVALID_HANDLE_VALUE, STATUS_PENDING,
+			ERROR_BAD_PIPE, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
+			ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, FILETIME,
+			GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, STATUS_PENDING,
 		},
 		Storage::FileSystem::{
 			CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
@@ -623,10 +632,13 @@ mod imp {
 			}
 		}
 
-		pub fn available(&mut self) -> io::Result<usize> {
+		pub fn poll_available(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
 			match self {
-				Self::End(e) => e.available(),
-				Self::Bridge(b) => b.chosen.as_mut().map_or(Ok(0), WinEnd::available),
+				Self::End(e) => e.poll_available(cx),
+				Self::Bridge(b) => b
+					.chosen
+					.as_mut()
+					.map_or(Poll::Ready(Ok(0)), |e| e.poll_available(cx)),
 			}
 		}
 
@@ -650,10 +662,16 @@ mod imp {
 		}
 
 		/// [`OsPipe::poll_unopened`]: the connects that completed taken first.
+		/// One the kernel finished and the thread pool has yet to report counts
+		/// as opened: its client may have written and gone.
 		pub fn poll_unopened(&mut self, cx: &Context<'_>) -> bool {
 			match self {
 				Self::Bridge(b) if b.chosen.is_none() => {
-					b.poll_listen(cx).is_err() || b.listeners.iter().all(|l| l.since.is_none())
+					b.poll_listen(cx).is_err()
+						|| b
+							.listeners
+							.iter()
+							.all(|l| l.since.is_none() && !l.end.was_opened())
 				},
 				_ => false,
 			}
@@ -1071,6 +1089,25 @@ mod imp {
 			})
 		}
 
+		/// Whether a client opened this end, which reads, since it last
+		/// listened: asked of the pipe itself, as the completion of the
+		/// connect takes its time to be delivered.
+		fn was_opened(&self) -> bool {
+			// SAFETY: our own server handle; no output is asked for.
+			let peeked = unsafe {
+				PeekNamedPipe(
+					self.raw(),
+					ptr::null_mut(),
+					0,
+					ptr::null_mut(),
+					ptr::null_mut(),
+					ptr::null_mut(),
+				)
+			} != 0;
+			// A pipe that still listens is in no state to be peeked at.
+			peeked || !is_os(&io::Error::last_os_error(), ERROR_BAD_PIPE)
+		}
+
 		/// After its client left (a [`Bridge`] instance a probing open took):
 		/// disconnect and listen again, the next [`Self::poll_connect`]
 		/// waiting for a new client. Only with no operation in flight.
@@ -1167,19 +1204,29 @@ mod imp {
 			self.poll_settle(cx)
 		}
 
-		pub fn available(&mut self) -> io::Result<usize> {
+		pub fn poll_available(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
 			if self.inflight == Inflight::Reading {
-				let done = self.op.state.lock().done.take();
-				if let Some((code, moved)) = done {
-					self.inflight = Inflight::Idle;
-					let r = if code == 0 {
-						Ok(moved)
-					} else {
-						Err(io::Error::from_raw_os_error(code as i32))
-					};
-					self.took(r)?;
+				// The read may have taken bytes out of the pipe with its
+				// completion still to be delivered: they are in neither place
+				// one can count. Called back, it completes with what it took,
+				// or as aborted, having taken nothing.
+				// SAFETY: the operation in flight on our open handle. One that
+				// is finished already is not found, which is as good.
+				unsafe { CancelIoEx(self.raw(), self.op.ov.get()) };
+				match std::task::ready!(self.poll_op(cx)) {
+					Err(e) if is_os(&e, ERROR_OPERATION_ABORTED) => {},
+					r => {
+						if let Err(e) = self.took(r) {
+							return Poll::Ready(Err(e));
+						}
+					},
 				}
 			}
+			Poll::Ready(self.waiting())
+		}
+
+		/// Bytes in our buffer and in the pipe, with no read in flight.
+		fn waiting(&self) -> io::Result<usize> {
 			let mut waiting = 0u32;
 			// SAFETY: a zero-size peek on our open pipe handle takes no buffer
 			// and reports the bytes waiting.

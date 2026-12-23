@@ -932,16 +932,28 @@ impl<'e, 'c> Expander<'e, 'c> {
 			},
 			_ => {
 				let me = self.cx.host.user();
-				return Ok((user == me.name.as_slice()).then_some(me.home));
+				return Ok((user == me.name.as_slice()).then(|| self.home_of(me.home)));
 			},
 		};
 		let v = state::lookup(&self.k.root, self.cx.store, self.vp, var)?
 			.and_then(|v| v.as_scalar().map(BString::from));
 		Ok(match (v, user) {
 			(Some(v), _) => Some(v),
-			(None, b"") => Some(self.cx.host.user().home),
+			(None, b"") => {
+				let home = self.cx.host.user().home;
+				Some(self.home_of(home))
+			},
 			(None, _) => None,
 		})
+	}
+
+	/// The user database's `home` as the shell spells paths.
+	fn home_of(&self, home: BString) -> BString {
+		if self.k.engine.config().platform == crate::bash::ids::Platform::Windows {
+			crate::bash::fs::windows_slash_path(&home, &home)
+		} else {
+			home
+		}
 	}
 
 	fn part(
@@ -959,7 +971,14 @@ impl<'e, 'c> Expander<'e, 'c> {
 			Part::Param(p) => self.param(unit, p, sink, inq || p.quoted, rhs)?,
 			Part::Comsub { entry, kind, quoted, text } => {
 				let out = self.comsub(unit, *entry, *kind, *text)?;
-				sink.value(&out, inq || *quoted);
+				let quoted = inq || *quoted;
+				// Split into fields, a Windows program's lines end where a
+				// Unix one's do.
+				if !quoted && matches!(sink, Sink::Fields(_)) {
+					sink.value(&pi_vfs::posix::unix_lines(&out), quoted);
+				} else {
+					sink.value(&out, quoted);
+				}
 			},
 			Part::Arith { text, quoted } => {
 				let v = match self.arith(text) {

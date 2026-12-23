@@ -5,11 +5,13 @@
 #![cfg_attr(unix, feature(process_setsid))]
 
 /// Atomic whole-file replacement behind `sponge FILE` and `sd`'s in-place edits.
-#[cfg(any(feature = "util.sd", feature = "util.sponge"))]
+#[cfg(any(feature = "util.sd", feature = "util.sponge", feature = "util.stand-ins"))]
 mod atomic_write;
 /// Output block sizes for `du` and `df`.
 #[cfg(any(feature = "util.du", feature = "util.df"))]
 mod block_size;
+#[cfg(windows)]
+mod blocked_read;
 mod duration;
 pub mod extras;
 #[cfg(any(feature = "util.cp", feature = "util.ln", feature = "util.mv"))]
@@ -214,6 +216,8 @@ mod seq;
 mod sort;
 #[cfg(feature = "util.sponge")]
 mod sponge;
+#[cfg(all(feature = "util.stand-ins", any(unix, windows)))]
+mod stand_in;
 #[cfg(feature = "util.stat")]
 mod stat;
 #[cfg(feature = "util.strings")]

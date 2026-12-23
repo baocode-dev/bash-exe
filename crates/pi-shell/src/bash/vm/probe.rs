@@ -932,7 +932,7 @@ mod tests {
 		assert_eq!(absolute(b"/home/u", b"virtual://x"), "virtual://x");
 		assert_eq!(absolute(b"virtual://d", b"a.txt"), "virtual://d/a.txt");
 		assert_eq!(absolute(b"virtual://", b"a"), "virtual://a");
-		assert_eq!(absolute(b"virtual://d", b"/etc"), "/etc");
+		assert_eq!(absolute(b"virtual://d", b"/opt"), "/opt");
 	}
 
 	/// A cooked Windows console ends a typed line with `\r\n`; kept, the

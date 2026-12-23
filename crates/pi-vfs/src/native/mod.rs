@@ -6,6 +6,8 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(not(windows))]
+pub(crate) use std::fs::remove_file;
 use std::{
 	fs,
 	future::{Future, ready},
@@ -23,8 +25,8 @@ pub(crate) use self::unix::{
 pub(crate) use self::windows::{
 	HandleInfo, access, allocated_size, chown, close, file_id, file_id_of, file_is_locked,
 	file_metadata, file_set_permissions, file_set_times, fstat_fs, get_xattr, link_count,
-	list_xattr, make_node, remove_xattr, set_dir_mode, set_permissions, set_times, set_xattr,
-	stat_fs, symlink,
+	list_xattr, make_node, remove_file, remove_xattr, set_dir_mode, set_permissions, set_times,
+	set_xattr, stat_fs, symlink,
 };
 use crate::{
 	canonicalize::{Resolver, canonicalize},
@@ -32,6 +34,7 @@ use crate::{
 	error::not_a_directory,
 	file::File,
 	metadata::Metadata,
+	names,
 	options::{CanonicalizeOptions, OpenOptions},
 	runtime::park_on,
 };
@@ -45,12 +48,12 @@ pub(crate) fn open(path: &Path, options: &OpenOptions) -> io::Result<File> {
 // work the way the unix dev/ino pair does.
 #[cfg(windows)]
 pub(crate) fn metadata(path: &Path) -> io::Result<Metadata> {
-	windows::path_metadata(path, true)
+	windows::named_metadata(path, true)
 }
 
 #[cfg(windows)]
 pub(crate) fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
-	windows::path_metadata(path, false)
+	windows::named_metadata(path, false)
 }
 
 #[cfg(not(windows))]
@@ -79,15 +82,18 @@ pub(crate) fn create_dir(path: &Path, mode: Option<u32>, recursive: bool) -> io:
 struct NativeResolver;
 
 fn symlink_target(path: &Path) -> io::Result<Option<PathBuf>> {
+	let path = &*names::file(path);
 	if fs::symlink_metadata(path)?.file_type().is_symlink() {
-		fs::read_link(path).map(Some)
+		fs::read_link(path).map(|target| Some(names::from_host(target)))
 	} else {
 		Ok(None)
 	}
 }
 
 fn require_dir(path: &Path) -> io::Result<()> {
-	fs::metadata(path)?.is_dir().ok_or_else(not_a_directory)
+	fs::metadata(names::file(path))?
+		.is_dir()
+		.ok_or_else(not_a_directory)
 }
 
 impl Resolver for NativeResolver {
@@ -99,7 +105,7 @@ impl Resolver for NativeResolver {
 	}
 
 	fn exists(&self, path: &Path) -> impl Future<Output = bool> + Send {
-		ready(path.exists())
+		ready(names::file(path).exists())
 	}
 
 	fn require_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {

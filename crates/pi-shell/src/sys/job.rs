@@ -115,7 +115,26 @@ pub fn exit_status(code: u32, killed: bool, console: Option<Signal>) -> ExitStat
 		{
 			ExitStatus::Signaled(sig)
 		},
-		code => ExitStatus::Exited(code as i32),
+		code => ExitStatus::Exited(status_of(code)),
+	}
+}
+
+/// The shell's status, 0 to 255, for a Windows exit code: that of the signal
+/// a crash would be elsewhere, else the code's low byte, but 1 where that
+/// would turn a failure into 0.
+const fn status_of(code: u32) -> i32 {
+	match code {
+		0..=0xff => code as i32,
+		// Illegal instruction: SIGILL.
+		0xc000_001d => 132,
+		// `abort()` (a fail-fast exit), and the debug runtime's: SIGABRT.
+		0xc000_0409 | 0x4000_0015 => 134,
+		// Float and integer division by zero, integer overflow: SIGFPE.
+		0xc000_008e | 0xc000_0094 | 0xc000_0095 => 136,
+		// Access violation, in-page error, stack overflow: SIGSEGV.
+		0xc000_0005 | 0xc000_0006 | 0xc000_00fd => 139,
+		_ if code & 0xff == 0 => 1,
+		_ => (code & 0xff) as i32,
 	}
 }
 
@@ -210,6 +229,23 @@ mod tests {
 		// byte is a plain exit.
 		assert_eq!(exit_status(2 << 8, false, None), ExitStatus::Signaled(Signal::Int));
 		assert_eq!(exit_status(15 << 8, false, None), ExitStatus::Signaled(Signal::Term));
-		assert_eq!(exit_status(0x201, false, None), ExitStatus::Exited(0x201));
+		assert_eq!(exit_status(0x201, false, None), ExitStatus::Exited(1));
+	}
+
+	#[test]
+	fn exit_codes_fit_a_status() {
+		for (code, status) in [
+			(0, 0),
+			(255, 255),
+			(300, 44),
+			(-1_i32 as u32, 255),
+			(-4058_i32 as u32, 38),
+			(0x1_0000, 1),
+			(0x8000_0000, 1),
+			(0xc000_0005, 139),
+			(0xc000_0409, 134),
+		] {
+			assert_eq!(exit_status(code, false, None), ExitStatus::Exited(status), "{code:#x}");
+		}
 	}
 }

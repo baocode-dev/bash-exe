@@ -510,9 +510,7 @@ pub fn strerror(err: &io::Error) -> Cow<'static, str> {
 	// ("The system cannot find the file specified.") are no shell's: an
 	// error with a POSIX counterpart takes its text, as MSYS2's shells do.
 	if let Some(code) = err.raw_os_error() {
-		if cfg!(windows)
-			&& let Some(text) = posix_text(err.kind())
-		{
+		if let Some(text) = pi_vfs::posix::error_text(err) {
 			return Cow::Borrowed(text);
 		}
 		let text = err.to_string();
@@ -544,6 +542,7 @@ const fn posix_text(kind: io::ErrorKind) -> Option<&'static str> {
 		io::ErrorKind::FileTooLarge => "File too large",
 		io::ErrorKind::TooManyLinks => "Too many links",
 		io::ErrorKind::CrossesDevices => "Invalid cross-device link",
+		io::ErrorKind::NotSeekable => "Illegal seek",
 		_ => return None,
 	})
 }

@@ -198,11 +198,17 @@ fn unary(ctx: &mut Ctx<'_, '_>, op: u8, arg: &[u8], cond: bool) -> T<bool> {
 			};
 			let path = absolute(&ctx.vp.cwd, arg);
 			ctx.probe(Probe::Access { path, mode })? == ProbeResult::Ok(true)
+				|| (op != b'w' && super::names::unix_place(ctx, arg)?.is_some())
 		},
 		b'h' | b'L' => stat(ctx, arg, false)?.is_some_and(|s| s.kind == StatKind::Symlink),
 		_ => {
 			let Some(s) = stat_plain(ctx, arg)? else {
-				return Ok(false);
+				return Ok(match (op, super::names::unix_place(ctx, arg)?) {
+					(b'a' | b'e' | b's', Some(_)) => true,
+					(b'f', Some(kind)) => kind == StatKind::File,
+					(b'd', Some(kind)) => kind == StatKind::Dir,
+					_ => false,
+				});
 			};
 			let user = ctx.cx.host.user();
 			match op {
@@ -294,7 +300,8 @@ fn binary(ctx: &mut Ctx<'_, '_>, op: &[u8], l: &[u8], r: &[u8], cond: bool) -> T
 fn regex_match(ctx: &mut Ctx<'_, '_>, s: &[u8], re: &[u8]) -> T<bool> {
 	const NAME: &[u8] = b"BASH_REMATCH";
 	let icase = ctx.option(OptId::Nocasematch)?;
-	let regex = Regex::new(re, icase)
+	let utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+	let regex = Regex::with_utf8(re, icase, utf8)
 		.map_err(|err| Fail::Syntax(Diag::InvalidRegex { pattern: re.into(), err }))?;
 	let caps = regex.captures(s);
 	let cur = ctx.var(NAME)?;

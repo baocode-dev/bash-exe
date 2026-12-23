@@ -3,7 +3,6 @@
 //! Ported from uutils findutils 0.8.0.
 
 use std::{
-	collections::HashMap,
 	error::Error,
 	ffi::{OsStr, OsString},
 	fmt::Display,
@@ -147,45 +146,84 @@ fn count_osstr_chars_for_exec(s: &OsStr) -> usize {
 	s.as_bytes().len() + 1
 }
 
+/// The most `arg` takes on a Windows command line, however the program it is
+/// for wants it quoted: a blank and two quotes, an escape for every quote and
+/// backslash, and the Windows folder a POSIX path is spelled with.
+#[cfg(windows)]
+fn quoted_len(arg: &OsStr) -> usize {
+	use std::{os::windows::ffi::OsStrExt, sync::LazyLock};
+	static ROOT: LazyLock<usize> =
+		LazyLock::new(|| std::env::temp_dir().as_os_str().encode_wide().count());
+	let escaped: usize = arg
+		.encode_wide()
+		.map(|unit| 1 + usize::from(unit == u16::from(b'"') || unit == u16::from(b'\\')))
+		.sum();
+	let bytes = arg.as_encoded_bytes();
+	let posix = bytes.starts_with(b"/") || bytes.windows(4).any(|part| part == b"/tmp");
+	escaped + 3 + if posix { *ROOT } else { 0 }
+}
+
+/// [`quoted_len`] for a batch file, whose `%` each take a no-op `%%cd:~,`.
+#[cfg(windows)]
+fn batch_quoted_len(arg: &OsStr) -> usize {
+	quoted_len(arg) + 7 * arg.as_encoded_bytes().iter().filter(|&&b| b == b'%').count()
+}
+
+/// The string and its `argv` pointer: `ARG_MAX` covers both.
+#[cfg(unix)]
+fn exec_len(arg: &OsStr) -> usize {
+	count_osstr_chars_for_exec(arg) + std::mem::size_of::<*const libc::c_char>()
+}
+
 #[derive(Clone)]
 struct MaxCharsCommandSizeLimiter {
 	current_size: usize,
 	max_chars:    usize,
-	per_arg_overhead: usize,
+	/// What one argument takes of `max_chars`.
+	len:          fn(&OsStr) -> usize,
 }
 
 impl MaxCharsCommandSizeLimiter {
+	/// `-s`: counts the strings alone.
 	fn new(max_chars: usize) -> Self {
-		Self { current_size: 0, max_chars, per_arg_overhead: 0 }
+		Self { current_size: 0, max_chars, len: count_osstr_chars_for_exec }
 	}
 
+	/// The system's limit for running `program`.
 	#[cfg(windows)]
-	fn new_system(_env: &HashMap<OsString, OsString>) -> MaxCharsCommandSizeLimiter {
-		// Taken from the CreateProcess docs.
-		const MAX_CMDLINE: usize = 32767;
-		MaxCharsCommandSizeLimiter::new(MAX_CMDLINE)
+	fn new_system(host: &Host, program: &OsStr) -> Self {
+		// `CreateProcess` takes 32767 characters, `cmd.exe` 8191. The room left
+		// is for launchers, which start the real program with a longer line.
+		const MAX_CMDLINE: usize = 32767 - 2048;
+		const MAX_BATCH: usize = 8191 - 1024;
+		let path = host.var("PATH").unwrap_or_default();
+		let file = crate::which::locate(host, path, &program.to_string_lossy(), false);
+		let batch = file.first().and_then(|file| file.extension()).is_some_and(|extension| {
+			extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+		});
+		if batch {
+			Self { current_size: 0, max_chars: MAX_BATCH, len: batch_quoted_len }
+		} else {
+			Self { current_size: 0, max_chars: MAX_CMDLINE, len: quoted_len }
+		}
 	}
 
 	#[cfg(unix)]
-	fn new_system(env: &HashMap<OsString, OsString>) -> Self {
+	fn new_system(host: &Host, _program: &OsStr) -> Self {
 		// POSIX requires that we leave 2048 bytes of space so that the child processes
 		// can have room to set their own environment variables.
 		const ARG_HEADROOM: usize = 2048;
 		let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
-		let pointer_size = std::mem::size_of::<*const libc::c_char>();
 
-		let env_size: usize = env
-			.iter()
+		let env_size: usize = host
+			.env()
 			// The two string terminators account for '=' and '\0'; envp has one pointer.
 			.map(|(var, value)| {
-				count_osstr_chars_for_exec(var) + count_osstr_chars_for_exec(value) + pointer_size
+				count_osstr_chars_for_exec(OsStr::new(var)) + exec_len(OsStr::new(value))
 			})
 			.sum();
-
-		let mut limiter = Self::new(arg_max.saturating_sub(ARG_HEADROOM).saturating_sub(env_size).max(1));
-		// ARG_MAX covers argv pointers as well as strings. Keep -s string-only.
-		limiter.per_arg_overhead = pointer_size;
-		limiter
+		let max_chars = arg_max.saturating_sub(ARG_HEADROOM).saturating_sub(env_size).max(1);
+		Self { current_size: 0, max_chars, len: exec_len }
 	}
 }
 
@@ -195,7 +233,7 @@ impl CommandSizeLimiter for MaxCharsCommandSizeLimiter {
 		arg: Argument,
 		cursor: LimiterCursor<'_>,
 	) -> Result<Argument, ExhaustedCommandSpace> {
-		let chars = count_osstr_chars_for_exec(&arg.arg) + self.per_arg_overhead;
+		let chars = (self.len)(&arg.arg);
 		if self.current_size + chars <= self.max_chars {
 			let arg = cursor.try_next(arg)?;
 			self.current_size += chars;
@@ -1075,11 +1113,6 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 		},
 		_ => ExecAction::Echo,
 	};
-	let env: HashMap<OsString, OsString> = host
-		.env()
-		.map(|(key, value)| (OsString::from(key), OsString::from(value)))
-		.collect();
-
 	let mut limiters = LimiterCollection::new();
 	if let Some(max_args) = max_args {
 		limiters.add(MaxArgsCommandSizeLimiter::new(max_args));
@@ -1090,7 +1123,11 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 	if let Some(max_chars) = options.max_chars {
 		limiters.add(MaxCharsCommandSizeLimiter::new(max_chars));
 	}
-	limiters.add(MaxCharsCommandSizeLimiter::new_system(&env));
+	let program = match &action {
+		ExecAction::Command(args) => args[0].as_os_str(),
+		ExecAction::Echo => OsStr::new("echo"),
+	};
+	limiters.add(MaxCharsCommandSizeLimiter::new_system(host, program));
 
 	let mut builder_options =
 		CommandBuilderOptions::new(action, limiters, replace.clone()).map_err(|_| {
@@ -1232,6 +1269,15 @@ mod tests {
 				},
 			}
 		}
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn quoting_counts_towards_the_command_line() {
+		assert_eq!(quoted_len(OsStr::new("ab")), 5);
+		assert_eq!(quoted_len(OsStr::new(r#"a\"b"#)), 9);
+		assert!(quoted_len(OsStr::new("/tmp/x")) > 9);
+		assert_eq!(batch_quoted_len(OsStr::new("%a")), 12);
 	}
 
 	#[test]

@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use crate::{
 	bash::{
 		DirEntry, DirIter, File, FileKind, Fs, FsPending, FsPoll, OpenFlags, OsHandle, Stat,
-		fs::{Access, SeekFrom, StatKind, TempNode, TempPurpose},
+		fs::{Access, SeekFrom, StatKind, TempNode, TempPurpose, msys_drive_path},
 	},
 	testkit::rng::Rng,
 };
@@ -230,7 +230,9 @@ impl MemFs {
 		let nodes = self.nodes.lock();
 		for _ in 0..40 {
 			match nodes.get(path.as_slice()) {
-				Some(Node::Link { target }) => path = link_target(&path, target),
+				Some(Node::Link { target }) => {
+					path = link_target(&path, &key(target.as_bstr()));
+				},
 				_ => break,
 			}
 		}
@@ -340,6 +342,19 @@ fn parent(path: &[u8]) -> &[u8] {
 		Some(0) | None => b"/",
 		Some(i) => &path[..i],
 	}
+}
+
+/// `path` as the nodes are keyed: on Windows the shell names the `/tmp` tree
+/// by the temporary directory it stands for ([`msys_drive_path`]).
+fn key(path: &BStr) -> std::borrow::Cow<'_, BStr> {
+	if cfg!(windows)
+		&& let Some(temp) = msys_drive_path(b"/tmp")
+		&& let Some(rest) = path.strip_prefix(temp.as_slice())
+		&& (rest.is_empty() || rest.starts_with(b"/"))
+	{
+		return std::borrow::Cow::Owned([b"/tmp", rest].concat().into());
+	}
+	std::borrow::Cow::Borrowed(path)
 }
 
 const fn trim(path: &[u8]) -> &[u8] {
@@ -539,11 +554,13 @@ fn stat_of(node: &Node) -> Stat {
 
 impl Fs for MemFs {
 	fn open(&mut self, path: &BStr, flags: OpenFlags, mode: u32) -> FsPoll<Box<dyn File>> {
+		let path = &*key(path);
 		let res = self.open_now(path, flags, mode);
 		self.answer(res)
 	}
 
 	fn stat(&mut self, path: &BStr, follow: bool) -> FsPoll<Stat> {
+		let path = &*key(path);
 		let node = if follow {
 			self.node(path)
 		} else {
@@ -554,6 +571,7 @@ impl Fs for MemFs {
 	}
 
 	fn access(&mut self, path: &BStr, mode: Access) -> FsPoll<()> {
+		let path = &*key(path);
 		let res = self.node(path).and_then(|n| {
 			let bits = match n {
 				Node::File { mode, .. } | Node::Dir { mode } => mode,
@@ -574,6 +592,7 @@ impl Fs for MemFs {
 	}
 
 	fn read_dir(&mut self, path: &BStr) -> FsPoll<Box<dyn DirIter>> {
+		let path = &*key(path);
 		let dir = trim(path);
 		let res = match self.node(dir) {
 			Ok(Node::Dir { .. }) => {
@@ -602,6 +621,7 @@ impl Fs for MemFs {
 	}
 
 	fn readlink(&mut self, path: &BStr) -> FsPoll<BString> {
+		let path = &*key(path);
 		let res = match self.lnode(path) {
 			Ok(Node::Link { target }) => Ok(target),
 			Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
@@ -611,6 +631,7 @@ impl Fs for MemFs {
 	}
 
 	fn realpath(&mut self, path: &BStr) -> FsPoll<BString> {
+		let path = &*key(path);
 		let res = self.node(path).map(|_| BString::from(trim(path)));
 		self.answer(res)
 	}
@@ -623,6 +644,7 @@ impl Fs for MemFs {
 	}
 
 	fn chdir_check(&mut self, path: &BStr) -> FsPoll<()> {
+		let path = &*key(path);
 		let res = match self.node(path) {
 			Ok(Node::Dir { .. }) => Ok(()),
 			Ok(Node::File { .. } | Node::Null | Node::Link { .. }) => {
@@ -634,6 +656,7 @@ impl Fs for MemFs {
 	}
 
 	fn unlink(&mut self, path: &BStr) -> FsPoll<()> {
+		let path = &*key(path);
 		let res = {
 			let mut nodes = self.nodes.lock();
 			match nodes.get(trim(path)) {
@@ -649,6 +672,8 @@ impl Fs for MemFs {
 	}
 
 	fn rename(&mut self, from: &BStr, to: &BStr) -> FsPoll<()> {
+		let from = &*key(from);
+		let to = &*key(to);
 		let res = {
 			let (from, to) = (trim(from), trim(to));
 			let mut nodes = self.nodes.lock();
@@ -693,6 +718,7 @@ impl Fs for MemFs {
 	}
 
 	fn symlink(&mut self, target: &BStr, path: &BStr) -> FsPoll<()> {
+		let path = &*key(path);
 		let res = {
 			let mut nodes = self.nodes.lock();
 			if nodes.contains_key(trim(path)) {
@@ -708,6 +734,8 @@ impl Fs for MemFs {
 	}
 
 	fn link(&mut self, from: &BStr, to: &BStr) -> FsPoll<()> {
+		let from = &*key(from);
+		let to = &*key(to);
 		let res = match self.lnode(from) {
 			Ok(node) => {
 				let mut nodes = self.nodes.lock();
@@ -725,6 +753,7 @@ impl Fs for MemFs {
 	}
 
 	fn mkdir(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
+		let path = &*key(path);
 		let res = {
 			let path = trim(path);
 			let mut nodes = self.nodes.lock();
@@ -745,6 +774,7 @@ impl Fs for MemFs {
 	}
 
 	fn rmdir(&mut self, path: &BStr) -> FsPoll<()> {
+		let path = &*key(path);
 		let res = {
 			let path = trim(path);
 			let mut nodes = self.nodes.lock();
@@ -764,6 +794,7 @@ impl Fs for MemFs {
 	}
 
 	fn chmod(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
+		let path = &*key(path);
 		let res = self.update(path, |node| match node {
 			Node::File { mode: m, .. } | Node::Dir { mode: m } => {
 				*m = mode & 0o7777;
@@ -782,6 +813,7 @@ impl Fs for MemFs {
 	}
 
 	fn lock(&mut self, path: &BStr) -> FsPoll<Box<dyn File>> {
+		let path = &*key(path);
 		let resolved = self.resolve_links(path);
 		let res = if self.locks.lock().contains(&resolved) {
 			Err(io::ErrorKind::WouldBlock.into())

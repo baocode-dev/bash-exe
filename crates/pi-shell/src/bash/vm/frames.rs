@@ -254,6 +254,7 @@ struct ProcImage {
 	/// has no `Run` to keep the flag on).
 	exit_trap_run: bool,
 	procsubs:      Vec<(u32, i32)>,
+	reader:        bool,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
 	trace_base:    u32,
@@ -625,6 +626,7 @@ impl Shell {
 				transient: p.transient,
 				exit_trap_run: p.exit_trap_run,
 				procsubs: p.procsubs.clone(),
+				reader: p.reader,
 				coprocs: p.coprocs.clone(),
 				restore_opts: p.restore_opts.clone(),
 				trace_base: p.trace_base,
@@ -862,6 +864,7 @@ impl Shell {
 			vp.stopped = p.stopped;
 			vp.exit_trap_run = p.exit_trap_run;
 			vp.procsubs = p.procsubs;
+			vp.reader = p.reader;
 			vp.coprocs = p.coprocs;
 			vp.restore_opts = p.restore_opts;
 			vp.trace_base = p.trace_base;

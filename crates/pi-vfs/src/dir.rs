@@ -141,14 +141,14 @@ impl DirEntry {
 
 	pub fn path(&self) -> PathBuf {
 		match &self.repr {
-			EntryRepr::Native(entry) => entry.path(),
+			EntryRepr::Native(entry) => crate::names::from_host(entry.path()),
 			EntryRepr::Virtual(virt) => virt.path.clone(),
 		}
 	}
 
 	pub fn file_name(&self) -> OsString {
 		match &self.repr {
-			EntryRepr::Native(entry) => entry.file_name(),
+			EntryRepr::Native(entry) => crate::names::from_host_name(entry.file_name()),
 			EntryRepr::Virtual(virt) => virt.file_name.clone(),
 		}
 	}

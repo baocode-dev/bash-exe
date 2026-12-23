@@ -14,10 +14,11 @@ use bstr::{BStr, BString, ByteSlice};
 use crate::bash::CpuTimes;
 use crate::{
 	bash::{
-		ControlHandle, Deadline, Event, ExitStatus, ExtProc, File, Fs, IntrinsicId, Invocation,
-		ModeId, NativeRef, ProcEvent, ResolveCtx, Resolved, Rlimit, SpawnFuture, SpawnSpec, StdFd,
-		SystemTimeLike, Task, Timer, TtyInfo, UserInfo, Verdict, Vpid,
+		ControlHandle, CpuTimes, Deadline, Event, ExitStatus, ExtProc, File, Fs, IntrinsicId,
+		Invocation, ModeId, NativeRef, ProcEvent, ResolveCtx, Resolved, Rlimit, SpawnFuture,
+		SpawnSpec, StdFd, SystemTimeLike, Task, Timer, TtyInfo, UserInfo, Verdict, Vpid,
 	},
+	host::{spool, urls},
 	process::{pending_fs::PendingFs, signals::Signals, timer::Timers},
 	sys::{Exits, NativeSpawner, Sessions, SpawnConfig, StdFs, std_stream},
 };
@@ -261,7 +262,8 @@ impl crate::bash::Host for NativeHost {
 	}
 
 	fn fallback(&mut self, name: &BStr) -> Option<NativeRef> {
-		self.extras.as_ref()?.tools.native_extra(name)
+		let tools = &self.extras.as_ref()?.tools;
+		tools.native_extra(name).or_else(|| tools.stand_in(name))
 	}
 
 	fn restore_task(&mut self, _cmd: &NativeRef, _state: &[u8]) -> io::Result<Box<dyn Task>> {
@@ -271,13 +273,24 @@ impl crate::bash::Host for NativeHost {
 	/// Launches at once (a local process, no I/O to wait for): the future is
 	/// already complete.
 	fn spawn(&mut self, spec: SpawnSpec<'_>) -> SpawnFuture {
-		let spawned = self.spawner.spawn(spec).map(|child| -> Box<dyn ExtProc> {
-			match &self.bridge {
-				Some((ctl, root)) => Box::new(SignalsOnExit { child, ctl: ctl.clone(), root: *root }),
+		let bridge = self.bridge.clone();
+		let bridged = move |child| -> Box<dyn ExtProc> {
+			match bridge {
+				Some((ctl, root)) => Box::new(SignalsOnExit { child, ctl, root }),
 				None => child,
 			}
-		});
-		Box::pin(std::future::ready(spawned))
+		};
+		if !spool::wanted(&spec) {
+			return Box::pin(std::future::ready(self.spawner.spawn(spec).map(bridged)));
+		}
+		let patience = self.timer(Deadline(self.now_ns() + spool::PATIENCE.as_nanos() as u64));
+		let spawner = self.spawner.clone();
+		let (mut names, mut rest) = urls::split(spec);
+		Box::pin(async move {
+			let files = spool::collect(&mut names, &mut rest, patience).await;
+			let child = rest.launch(&names, |spec| spawner.spawn(spec))?;
+			Ok(bridged(spool::keep(child, files)))
+		})
 	}
 
 	/// Unix spawns fork: the child opens any path of the host's filesystem.
@@ -299,8 +312,7 @@ impl crate::bash::Host for NativeHost {
 		}
 		#[cfg(not(unix))]
 		{
-			let _ = (pid, signal);
-			Err(io::ErrorKind::Unsupported.into())
+			crate::sys::signal::signal_process(pid, signal)
 		}
 	}
 
@@ -460,6 +472,11 @@ impl crate::bash::Host for NativeHost {
 
 	fn logins(&self) -> io::Result<crate::bash::Logins> {
 		crate::sys::utmp::logins()
+	}
+
+	#[cfg(windows)]
+	fn cpu_times(&self) -> io::Result<CpuTimes> {
+		crate::sys::cpu_times()
 	}
 
 	#[cfg(unix)]

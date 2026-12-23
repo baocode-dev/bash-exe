@@ -26,6 +26,13 @@ working around that.
   `which`, `sha256sum` and the other hash sums, `base64`, `od`, `seq`,
   `timeout`, `nohup`, `sleep`, `ps`, `pgrep`, `pkill`, `sponge`, `ts`, `sd`,
   `rsync` and more (80-odd in all).
+- **Stand-ins for what Windows lacks**: `gzip`, `bzip2`, `xz`, `zip`, `unzip`,
+  `patch` (unified diffs), `file`, `xxd`, `hexdump`, `bc`, `expr`, `getopt`,
+  `split`, `csplit`, `column`, `fmt`, `join`, `shuf`, `numfmt`, `iconv`,
+  `dos2unix`, `install`, `tput`, `wget` (over Windows' curl), `nc`, `killall`,
+  `pstree`, `free`, `open` and others, 55 in all. They run only when `PATH` has
+  no program of the name; an option they do not know is an error, never
+  ignored. `which` answers `/usr/bin/NAME` for a tool that has no file.
 - **Paths**: `C:\work\app`, `C:/work/app`, `/c/work/app` and
   `/mnt/c/work/app` all name the same folder, and `/tmp` is the temporary
   folder. The shell prints them as `C:/work/app` (`pwd`, `$PWD`, `$HOME`,
@@ -35,7 +42,10 @@ working around that.
   (`PATH="$PATH:/c/tools"`), and Windows programs get it `;` separated.
   Windows programs get arguments as Git Bash passes them: `git -C /c/repo`
   sees `C:/repo`, `cmd //c dir` sees `/c` (`MSYS_NO_PATHCONV` and
-  `MSYS2_ARG_CONV_EXCL` work as there).
+  `MSYS2_ARG_CONV_EXCL` work as there), and so do variables
+  (`P=/c/x cmd //c 'echo %P%'` prints `C:/x`; `MSYS2_ENV_CONV_EXCL`). Git's
+  own Unix programs (`usr/bin`) get their arguments whole: `*`, `\` and quotes
+  arrive as written.
 - **Windows programs stay reachable**: a command line written for the Windows
   program a built-in shadows (`find /c "x" file`, `sort /r`) goes to that
   program; everything else on `PATH` (`git`, `node`, `python`, …) runs as
@@ -54,7 +64,8 @@ working around that.
   commands; `env` and `xargs` find `node.exe` and `npm.cmd` (`env -i` too);
   `pwd -W` prints `C:/…`; `$PPID` is the parent's pid; `rev` is there;
   `sed` edits files that are not UTF-8 (GBK) without touching their other
-  bytes; `chmod` sets and clears the read-only attribute.
+  bytes; `chmod` sets and clears the read-only attribute; scripts saved with
+  CRLF line ends run.
 
 ## Use
 

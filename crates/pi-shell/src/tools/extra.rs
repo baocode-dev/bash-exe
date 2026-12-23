@@ -341,14 +341,19 @@ impl CommandRunner for Runner {
 		&mut self,
 		command: ShellCommand,
 	) -> Pin<Box<dyn Future<Output = io::Result<CommandStatus>> + Send + 'static>> {
-		let response = self.lookup.program(&command).map(|program| {
+		let response = self.lookup.program(&command).and_then(|program| {
+			#[cfg(windows)]
+			if let Program::Path(path) = &program {
+				let argv: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
+				crate::sys::check_length(os_bytes(path.as_os_str()).as_bstr(), &argv)?;
+			}
 			let (reply, response) = flume::bounded(1);
 			let sent = self
 				.requests
 				.send(Request { command, program, reply })
 				.is_ok();
 			self.waker.wake_by_ref();
-			sent.then_some(response)
+			Ok(sent.then_some(response))
 		});
 		Box::pin(async move {
 			let response = response?.ok_or_else(cancelled)?;
@@ -430,6 +435,9 @@ impl Lookup {
 				Err(true) => denied = true,
 				Err(false) => {},
 			}
+		}
+		if self.config.stand_in(os_bytes(name).as_bstr()).is_some() {
+			return Ok(Program::Builtin);
 		}
 		let kind = if denied {
 			io::ErrorKind::PermissionDenied

@@ -216,11 +216,12 @@ fn script_file_errors_use_the_script_name() {
 
 #[test]
 fn external_commands_run_through_path() {
-	let out = output(
-		obash()
-			.args(["-c", "sh -c 'exit 3'; echo s=$?"])
-			.env("PATH", "/usr/bin:/bin"),
-	);
+	let (script, path) = if cfg!(windows) {
+		("cmd /c 'exit 3'; echo s=$?", format!("{}\\System32", std::env::var("SystemRoot").unwrap()))
+	} else {
+		("sh -c 'exit 3'; echo s=$?", "/usr/bin:/bin".to_owned())
+	};
+	let out = output(obash().args(["-c", script]).env("PATH", path));
 	assert_eq!(out.stdout, b"s=3\n");
 }
 

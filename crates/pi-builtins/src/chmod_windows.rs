@@ -52,6 +52,14 @@ impl Utility for Chmod {
 			}
 			match &*text {
 				"--" => options_done = true,
+				"--help" => {
+					let _ = write!(host.stdout, "{}", app().render_help());
+					return 0;
+				},
+				"--version" => {
+					let _ = write!(host.stdout, "{}", app().render_version());
+					return 0;
+				},
 				"--recursive" => opts.recursive = true,
 				"--verbose" => opts.verbose = true,
 				"--changes" => opts.changes = true,
@@ -244,6 +252,15 @@ fn app() -> Command {
 		.override_usage(format_usage(
 			"chmod [OPTION]... MODE[,MODE]... FILE...\n  or:  chmod [OPTION]... OCTAL-MODE FILE...",
 		))
+		.after_help(
+			"Options:\n  -c, --changes          like verbose but report only when a change is made\n  \
+			 -f, --silent, --quiet  suppress most error messages\n  -v, --verbose          output a \
+			 diagnostic for every file processed\n  -R, --recursive        change files and \
+			 directories recursively\n      --help             display this help and exit\n      \
+			 --version          output version information and exit\n\nWindows has no permission \
+			 bits: a mode without write permission sets the read-only\nattribute, one with it clears \
+			 it.",
+		)
 		.disable_help_flag(true)
 		.disable_version_flag(true)
 		.arg(

@@ -28,7 +28,9 @@
 //! waiting, and a read that blocks on an empty connection, arm it
 //! ([`InputPoll::arm`]): like a process woken from poll by the first write, the next
 //! read gets that write alone, even if the reading threads run only after the peer
-//! wrote more.
+//! wrote more. What the peer wrote *before* a poll still depends on how far it got,
+//! as between processes: a transfer's payload is always the same, but it may be
+//! split into a few frames more or less, 4 bytes each in the byte totals.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};

@@ -1798,8 +1798,13 @@ mod proc_snapshot {
 			if let Ok(pid) = i32::try_from(entry.owner_pid)
 				&& let Some(list) = threads.get_mut(&pid)
 			{
-				let times = thread_times(entry.tid);
-				list.push(ThreadInfo {
+				let times = match thread_times(entry.tid) {
+					Ok(times) => Some(times),
+					// It ended after the snapshot: no such thread id.
+					Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => None,
+					Err(_) => Some(None),
+				};
+				list.extend(times.map(|times| ThreadInfo {
 					state:       '?',
 					priority:    Some(entry.base_priority),
 					policy:      None,
@@ -1809,7 +1814,7 @@ mod proc_snapshot {
 						let age = now.saturating_sub(creation);
 						if age > 0 { 100.0 * kernel.saturating_add(user) as f64 / age as f64 } else { 0.0 }
 					}),
-				});
+				}));
 			}
 			// SAFETY: snapshot and entry remain valid.
 			ok = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) };
@@ -1817,12 +1822,14 @@ mod proc_snapshot {
 		threads
 	}
 
-	/// `(creation, kernel, user)` FILETIME ticks of one thread.
-	fn thread_times(tid: u32) -> Option<(u64, u64, u64)> {
+	/// `(creation, kernel, user)` FILETIME ticks of one thread, `None` when
+	/// they cannot be read; the error of opening it otherwise.
+	fn thread_times(tid: u32) -> std::io::Result<Option<(u64, u64, u64)>> {
 		// SAFETY: OpenThread returns a new owned query handle or null.
 		let handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
 		// SAFETY: a non-null result is a fresh handle nothing else owns.
-		let handle = OwnedHandle::try_from(unsafe { HandleOrNull::from_raw_handle(handle) }).ok()?;
+		let handle = OwnedHandle::try_from(unsafe { HandleOrNull::from_raw_handle(handle) })
+			.map_err(|_| std::io::Error::last_os_error())?;
 		let mut creation = FileTime::default();
 		let mut exit = FileTime::default();
 		let mut kernel = FileTime::default();
@@ -1837,7 +1844,7 @@ mod proc_snapshot {
 				&raw mut user,
 			)
 		};
-		(ok != 0).then(|| (creation.ticks(), kernel.ticks(), user.ticks()))
+		Ok((ok != 0).then(|| (creation.ticks(), kernel.ticks(), user.ticks())))
 	}
 
 	fn open_process_identity(pid: u32) -> Option<(Arc<OwnedHandle>, u64)> {

@@ -2370,6 +2370,11 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 						ctx.diag(d);
 						return Ok(super::Outcome { status: 1, control: super::Control::DiscardAll });
 					},
+					// So does one in the value of an integer variable.
+					Err(d @ Diag::Arith { .. }) => {
+						ctx.err(d);
+						return Ok(super::Outcome { status: 1, control: super::Control::DiscardAll });
+					},
 					Err(d) => {
 						ctx.err(d);
 						status = 1;

@@ -1044,10 +1044,10 @@ const READ_CHUNK: usize = 64 * 1024;
 fn display_path_for_operand(operand: &OsStr, resolved: &Path, path: &Path) -> PathBuf {
 	let rel = path.strip_prefix(resolved).unwrap_or(path);
 	if rel.is_empty() {
-		PathBuf::from(operand)
-	} else {
-		Path::new(operand).join(rel)
+		return PathBuf::from(operand);
 	}
+	let display = Path::new(operand).join(rel);
+	crate::host::forward_slash_display(&display).unwrap_or(display)
 }
 
 /// One searched file's output, handed to the consumer in path order.
@@ -1235,6 +1235,9 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		listed.layer.join_into(&mut path, &self.resolved, rel);
 		if listed.layer.is_native() {
 			listed.layer.join_into(&mut display, Path::new(&self.operand), rel);
+			if let Some(slashes) = crate::host::forward_slash_display(&display) {
+				display = slashes;
+			}
 		} else {
 			display = display_path_for_operand(&self.operand, &self.resolved, &path);
 		}
@@ -2329,13 +2332,7 @@ mod tests {
 		std::fs::write(&path, "needle\n").unwrap();
 		let (code, err) = run_with_stdout_file(&["-r", "needle", "tree"], tree.path(), &path).await;
 		assert_eq!(code, 2, "{err}");
-		// The name is built with `Path::join`, as the implementation builds
-		// it, so the separator is the native one.
-		let named = Path::new("tree").join("out.txt");
-		assert!(
-			err.contains(&format!("{}: input file is also the output", named.display())),
-			"{err}"
-		);
+		assert!(err.contains("tree/out.txt: input file is also the output"), "{err}");
 		assert_eq!(std::fs::read(&path).unwrap(), b"needle\n");
 	}
 
@@ -2512,7 +2509,7 @@ mod tests {
 		assert_eq!(code, 0, "{}", capture.err());
 		let expected: String = ["t/a/0.txt", "t/a/b/3.txt", "t/a/c/2.txt", "t/b/1.txt", "t/m.txt", "t/z.txt"]
 			.iter()
-			.map(|path| format!("{}\n", path.replace('/', std::path::MAIN_SEPARATOR_STR)))
+			.map(|path| format!("{path}\n"))
 			.collect();
 		assert_eq!(capture.out(), expected);
 	}

@@ -8,7 +8,7 @@ use std::process::Command;
 
 use super::*;
 use crate::host::run_util;
-use crate::rsync::Rsync;
+use crate::rsync::{Rsync, checksum};
 
 fn run(argv: &[&str], cwd: &Path) -> (i32, String, String) {
 	let (code, cap) = run_util::<Rsync>(argv, "", cwd);
@@ -342,27 +342,67 @@ fn local_delete_copies_terminate() {
 	}
 }
 
-/// Byte totals are a function of the transfer, not of thread timing: the same
-/// local copy run repeatedly reports identical `sent`/`received` counts (rsync
-/// 3.5.1 is deterministic here, even under CPU load). Frames meet reads only where
-/// upstream's processes would: reads happen at refills with the socketpair-sized
-/// in-process pipe, never ahead of them.
+/// The bytes of a local `-a` copy's setup, which the totals leave out, to the
+/// server and to the client: a 4-byte version and the checksum names (one
+/// length byte, or two from 128 on) each way, and from the server 2 bytes of
+/// compatibility flags and the 4-byte seed.
+fn local_setup_bytes() -> [usize; 2] {
+	let names = |am_server| {
+		let len = checksum::checksum_list(None, am_server).join(" ").len();
+		len + if len < 0x80 { 1 } else { 2 }
+	};
+	[4 + names(false), 4 + 2 + names(true) + 4]
+}
+
+/// The payload bytes of a multiplexed stream, which must end with a frame.
+fn payload_bytes(mut stream: &[u8]) -> usize {
+	let mut payload = 0;
+	while !stream.is_empty() {
+		let (header, rest) = stream.split_first_chunk::<4>().unwrap();
+		let len = (u32::from_le_bytes(*header) & 0x00FF_FFFF) as usize;
+		payload += len;
+		stream = &rest[len..];
+	}
+	payload
+}
+
+/// The totals a local copy reports are the bytes its connection carried, to the
+/// byte. Those can differ between copies of one tree, by whole 4-byte frame
+/// headers: a side sends what it has buffered when it must wait for input, so
+/// a request that arrives a moment later splits a frame in two (upstream's
+/// `perform_io` does the same). What the frames carry never differs.
 #[test]
-fn local_copy_byte_totals_are_deterministic() {
+fn local_copy_byte_totals_are_the_connections() {
 	let dir = tempfile::tempdir().unwrap();
-	make_tree(&dir.path().join("src"));
+	let src = dir.path().join("src");
+	make_tree(&src);
 	for i in 0..20 {
-		fs::write(dir.path().join(format!("src/sub/f{i}")), format!("file {i}\n").repeat(i + 1)).unwrap();
+		fs::write(src.join(format!("sub/f{i}")), format!("file {i}\n").repeat(i + 1)).unwrap();
 	}
-	let mut totals = Vec::new();
-	for run_no in 0..5 {
-		let dest = format!("d{run_no}/");
-		let (code, out, err) = run(&["-a", "--stats", "src/", &dest], dir.path());
+	let mut recording = transport::recording::start();
+	let setup = local_setup_bytes();
+	let mut payloads = Vec::new();
+	for copy in 0..10 {
+		let stats = copy % 2 == 0;
+		let (dest, log) = (format!("d{copy}/"), format!("--log-file=c{copy}.log"));
+		let report = if stats { "--stats" } else { &log };
+		let (code, out, err) = run(&["-a", report, "src/", &dest], dir.path());
 		assert_eq!((code, err.as_str()), (0, ""), "{out}");
-		let summary = out.lines().find(|l| l.starts_with("sent ")).unwrap();
-		totals.push(sent_received(summary));
+		assert_same_tree(&src, &dir.path().join(&dest));
+
+		let carried = recording.take();
+		let (reported, after) = if stats {
+			// --stats is taken before the goodbye: a frame of one byte each way,
+			// and the 8 bytes of MSG_BLOCK_STATS to the client.
+			(sent_received(out.lines().find(|l| l.starts_with("sent ")).unwrap()), [5, 12 + 5])
+		} else {
+			(log_exit_line(&fs::read_to_string(dir.path().join(format!("c{copy}.log"))).unwrap()), [0, 0])
+		};
+		let expected = [0, 1].map(|way| (carried[way].len() - setup[way] - after[way]) as i64);
+		assert_eq!([reported.0, reported.1], expected, "copy {copy}, {report}");
+		payloads.push([0, 1].map(|way| payload_bytes(&carried[way][setup[way]..])));
 	}
-	assert!(totals.windows(2).all(|w| w[0] == w[1]), "{totals:?}");
+	assert!(payloads.windows(2).all(|w| w[0] == w[1]), "{payloads:?}");
 }
 
 /// A server's stdio may be O_NONBLOCK: EAGAIN is retried, not fatal.

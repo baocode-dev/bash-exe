@@ -811,6 +811,10 @@ impl Kernel {
 	/// collected). A store failure reads as unknown (and is kept for the
 	/// next turn).
 	pub fn proc_state(&mut self, store: &mut dyn StateStore, vpid: Vpid) -> Option<ProcState> {
+		// Its record is written once the scheduler has it (`Shell::adopt`).
+		if self.spawned.iter().any(|p| p.vpid == vpid) {
+			return Some(ProcState::Running);
+		}
 		match store.get(Key::Proc(vpid)) {
 			Ok(Some(Record::Proc { status, .. })) => {
 				Some(status.map_or(ProcState::Running, ProcState::Exited))
@@ -826,6 +830,9 @@ impl Kernel {
 	/// Whether `vp` started child vproc `vpid` (its record names `vp` as
 	/// parent): a subshell copies `$!`, not its parent's children.
 	pub fn started(&mut self, store: &mut dyn StateStore, vp: Vpid, vpid: Vpid) -> bool {
+		if let Some(p) = self.spawned.iter().find(|p| p.vpid == vpid) {
+			return p.parent == Some(vp);
+		}
 		match store.get(Key::Proc(vpid)) {
 			Ok(Some(Record::Proc { parent, .. })) => *parent == Some(vp),
 			Ok(_) => false,
@@ -1475,7 +1482,7 @@ pub fn startup_values(
 	} else {
 		BString::default()
 	};
-	let defaults: [(&'static [u8], BString); 17] = [
+	let defaults: [(&'static [u8], BString); 18] = [
 		(b"IFS", BString::from(" \t\n")),
 		(b"PS2", BString::from("> ")),
 		(b"PS4", BString::from("+ ")),
@@ -1488,6 +1495,7 @@ pub fn startup_values(
 		(b"UID", BString::from(user.uid.to_string())),
 		(b"EUID", BString::from(user.euid.to_string())),
 		(b"HOSTTYPE", BString::from(std::env::consts::ARCH)),
+		(b"MACHTYPE", BString::from(crate::bash::invocation::machtype())),
 		// Git Bash's (MSYS2's), which scripts test for Windows
 		// (`[[ $OSTYPE == msys* ]]`).
 		(
@@ -1777,6 +1785,17 @@ impl Shell {
 		}
 	}
 
+	/// The shell is about to end: close its fds, so that the `>(…)` it
+	/// started see the end of their input.
+	pub(crate) fn close_root_fds(&mut self) {
+		self.procs[0].fds = FdTable::default();
+	}
+
+	/// Whether a `>(…)` the shell itself started still runs.
+	pub(crate) fn root_has_reader(&self) -> bool {
+		self.has_reader(self.procs[0].vpid)
+	}
+
 	/// Queue a script; see [`VprocSel`] for where it runs. A new subshell
 	/// starts from the shell's global state: it does not see the locals of
 	/// a function the shell is in the middle of (a host submits between
@@ -2023,6 +2042,11 @@ impl Shell {
 			let p = &self.procs[i];
 			// A subshell vproc exits once its frames and diagnostics are done.
 			if p.transient && !p.has_work() && p.out.is_empty() {
+				if self.has_reader(p.vpid) {
+					self.procs[i].fds = FdTable::default();
+					i += 1;
+					continue;
+				}
 				let p = self.procs.remove(i);
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
@@ -2034,10 +2058,22 @@ impl Shell {
 				self.k.ctl.notify();
 				self.rr = 0;
 				self.reaped(cx, p.parent, p.vpid, p.status);
+				// A parent before it in the list may have waited for it.
+				i = if p.reader { 0 } else { i };
 			} else {
 				i += 1;
 			}
 		}
+	}
+
+	/// Whether a `>(…)` that vproc `vpid` started still runs. Whoever reads
+	/// `vpid`'s output gets that of the `>(…)` too, so `vpid` ends after it,
+	/// its own fds closed first: they may be what the `>(…)` reads.
+	fn has_reader(&self, vpid: Vpid) -> bool {
+		self
+			.procs
+			.iter()
+			.any(|p| p.reader && p.parent == Some(vpid))
 	}
 
 	/// Write the OS pids jobs settled on during the turn
@@ -2904,6 +2940,7 @@ impl Vproc {
 			last_bg: proc::LastBg::default(),
 			getopts: proc::GetoptsState { optind: None, next: None, at: None },
 			procsubs: Vec::new(),
+			reader: false,
 			coprocs: Vec::new(),
 			restore_opts: Vec::new(),
 			rlimits: Vec::new(),

@@ -1805,7 +1805,7 @@ fn assign_now(
 }
 
 /// The command name in `/bin/NAME`, `/usr/bin/NAME` or `/usr/local/bin/NAME`.
-fn unix_bin_name(path: &[u8]) -> Option<&[u8]> {
+pub(super) fn unix_bin_name(path: &[u8]) -> Option<&[u8]> {
 	let base = [b"/bin/".as_slice(), b"/usr/bin/", b"/usr/local/bin/"]
 		.into_iter()
 		.find_map(|dir| path.strip_prefix(dir))?;
@@ -4970,6 +4970,7 @@ fn run_script_file(
 	// PATH (or hash table) result.
 	let name = st(vp).argv[0].clone();
 	let file = if name.contains(&b'/') { name } else { path };
+	let text: BString = crate::sys::shebang::script_text(text.into()).into();
 	super::nested::start_script(k, vp, cx, &env, &file, &text)
 }
 

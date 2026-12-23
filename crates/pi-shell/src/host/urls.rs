@@ -28,7 +28,7 @@ use crate::bash::{
 
 /// What a spawn hands the OS in place of the URLs it names; before
 /// [`resolve`], what the command wrote.
-pub(super) struct Names {
+pub(crate) struct Names {
 	/// The program.
 	pub path: BString,
 	/// The argument vector (`argv[0]` as written).
@@ -39,26 +39,26 @@ pub(super) struct Names {
 	pub cwd:  BString,
 }
 
-/// The parts of a [`SpawnSpec`] URL resolution does not touch, owned.
-pub(super) struct Rest {
-	stdio:       [StdioSpec; 3],
-	extra_fds:   Vec<(i32, StdioSpec)>,
-	pgroup:      PgroupSpec,
-	tag:         CmdTag,
-	vpid:        Vpid,
-	umask:       u32,
-	sigmask_ign: SigSet,
-	rlimits:     Vec<(Rlimit, Option<u64>, Option<u64>)>,
-	lineage:     Lineage,
-	redirs:      Option<ChildRedirs>,
-	ctty:        Option<OsHandle>,
+/// The rest of a [`SpawnSpec`], owned.
+pub(crate) struct Rest {
+	stdio:         [StdioSpec; 3],
+	pub extra_fds: Vec<(i32, StdioSpec)>,
+	pgroup:        PgroupSpec,
+	tag:           CmdTag,
+	vpid:          Vpid,
+	umask:         u32,
+	sigmask_ign:   SigSet,
+	rlimits:       Vec<(Rlimit, Option<u64>, Option<u64>)>,
+	lineage:       Lineage,
+	redirs:        Option<ChildRedirs>,
+	ctty:          Option<OsHandle>,
 }
 
 impl Rest {
 	/// Hand `launch` the spawn with the (resolved) `names` in place of the
 	/// ones it was split from. Synchronous: nothing of the spec outlives the
 	/// call, so no borrow of it crosses an await.
-	pub(super) fn launch<R>(self, names: &Names, launch: impl FnOnce(SpawnSpec<'_>) -> R) -> R {
+	pub(crate) fn launch<R>(self, names: &Names, launch: impl FnOnce(SpawnSpec<'_>) -> R) -> R {
 		let Self {
 			stdio,
 			extra_fds,
@@ -102,7 +102,7 @@ pub(super) fn names_url(spec: &SpawnSpec<'_>) -> bool {
 
 /// Take `spec` apart for a spawn that waits on the provider: the names as
 /// written (copied) and the rest (moved, its borrowed slice copied).
-pub(super) fn split(spec: SpawnSpec<'_>) -> (Names, Rest) {
+pub(crate) fn split(spec: SpawnSpec<'_>) -> (Names, Rest) {
 	let SpawnSpec {
 		path,
 		argv,

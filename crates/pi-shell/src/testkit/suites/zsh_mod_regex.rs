@@ -44,7 +44,10 @@ fn regex_match_sets_match_variables() {
 
 #[test]
 fn regex_match_counts_characters_in_the_locale() {
-	assert_eq!(zsh(r#"[[ "héllo" =~ "l+" ]]; echo $? $MATCH $MBEGIN $MEND"#), ok("0 ll 4 5\n"));
+	assert_eq!(
+		zsh(r#"LC_ALL=C; [[ "héllo" =~ "l+" ]]; echo $? $MATCH $MBEGIN $MEND"#),
+		ok("0 ll 4 5\n")
+	);
 	assert_eq!(
 		zsh(r#"LANG=en_US.UTF-8; [[ "héllo" =~ "l+" ]]; echo $? $MATCH $MBEGIN $MEND"#),
 		ok("0 ll 3 4\n")

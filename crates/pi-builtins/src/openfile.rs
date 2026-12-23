@@ -372,7 +372,7 @@ fn is_pipe(file: &std::fs::File) -> bool {
 }
 
 #[cfg(windows)]
-fn is_pipe(file: &std::fs::File) -> bool {
+pub(crate) fn is_pipe(file: &std::fs::File) -> bool {
 	use std::os::windows::io::AsRawHandle as _;
 
 	use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};

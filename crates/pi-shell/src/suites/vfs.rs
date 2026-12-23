@@ -15,7 +15,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bstr::{BStr, BString};
+use bstr::{BStr, BString, ByteSlice as _};
 use parking_lot::Mutex;
 use pi_vfs::{
 	CanonicalizeOptions, DirEntry, FileHandle, FileSystem, FileType, Metadata, OpenOptions,
@@ -442,11 +442,12 @@ fn native_local_paths_answer_at_once() {
 	ready(fs.access(file_b.as_ref(), Access::READ)).unwrap();
 	ready(fs.chdir_check(dir_b.as_ref())).unwrap();
 	// The resolved path a user writes: `canonicalize` without Windows'
-	// verbatim `\\?\` prefix (`cd -P`, `pwd -P` and `$PWD` show it).
+	// verbatim `\\?\` prefix and with `/` (`cd -P`, `pwd -P` and `$PWD` show
+	// it).
 	let real = host(&std::fs::canonicalize(dir.path()).unwrap());
 	let real = real
 		.strip_prefix(br"\\?\")
-		.map_or(real.clone(), BString::from);
+		.map_or(real.clone(), |real| real.replace(br"\", b"/").into());
 	assert_eq!(ready(fs.realpath(dir_b.as_ref())).unwrap(), real);
 
 	let mut listing = Vec::new();

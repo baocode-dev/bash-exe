@@ -369,32 +369,7 @@ fn link_files_in_dir(
 	let mut all_successful = true;
 	for srcpath in files {
 		let targetpath = if settings.no_dereference && filesystem.is_symlink(&target_dir_fs) {
-			let remove_target = |host: &mut Host| {
-				// In that case, we don't want to do link resolution.
-				if filesystem.is_file(&target_dir_fs)
-					&& let Err(e) = filesystem.remove_file(&target_dir_fs)
-				{
-					show_error(host, format_args!("Could not update {}: {e}", target_dir.quote()));
-				}
-				#[cfg(windows)]
-				if filesystem.is_dir(&target_dir_fs) {
-					// On Windows a directory symlink can be considered a directory.
-					if let Err(e) = filesystem.remove_dir(&target_dir_fs) {
-						show_error(host, format_args!("Could not update {}: {e}", target_dir.quote()));
-					}
-				}
-			};
-			match settings.overwrite {
-				OverwriteMode::NoClobber => {},
-				OverwriteMode::Interactive => {
-					if prompt_yes(host, format_args!("replace {}?", target_dir.quote())) {
-						remove_target(host);
-					}
-				},
-				OverwriteMode::Force => {
-					remove_target(host);
-				},
-			}
+			// The link itself is replaced, which `link` does as for any other.
 			target_dir.to_path_buf()
 		} else if let Some(name) = srcpath.as_os_str().to_str() {
 			match file_name(Path::new(name)) {
@@ -513,6 +488,24 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 		Cow::Borrowed(&*target)
 	};
 
+	// A hard link's source is looked at before anything changes.
+	let source_fs = if settings.symbolic {
+		None
+	} else {
+		let source_fs = host.resolve(&source);
+		let access = |error| LnError::Message(format!("failed to access {}: {}", source.quote(), strip_errno(&error)));
+		let followed = if settings.logical && filesystem.is_symlink(&source_fs) {
+			filesystem.canonicalize(&source_fs).map_err(access)?
+		} else {
+			source_fs
+		};
+		if filesystem.symlink_metadata(&followed).map_err(access)?.is_dir() {
+			return Err(LnError::FailedToCreateHardLinkDir(source.to_path_buf()).into());
+		}
+		Some(followed)
+	};
+
+	let mut replace = false;
 	if filesystem.is_symlink(&dst_fs) || filesystem.exists(&dst_fs) {
 		// Probe numbered backups from the resolved destination.
 		backup = backup_path(&filesystem, settings.backup, &dst_fs, &settings.suffix);
@@ -533,9 +526,7 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 				if !prompt_yes(host, format_args!("replace {}?", dst.quote())) {
 					return Err(LnError::SomeLinksFailed.into());
 				}
-
-				let _ = filesystem.remove_file(&dst_fs);
-				// In case of error, don't do anything
+				replace = backup.is_none();
 			},
 			OverwriteMode::Force => {
 				// Even in force overwrite mode, verify we are not targeting the same entry and
@@ -543,42 +534,31 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 				if !filesystem.is_symlink(&dst_fs) && is_same_entry(&filesystem, &src_fs, &dst_fs) {
 					return Err(LnError::SameFile(src.to_owned(), dst.to_owned()).into());
 				}
-				let _ = filesystem.remove_file(&dst_fs);
-				// In case of error, don't do anything
+				replace = backup.is_none();
 			},
 		}
 	}
 
-	let res: LnResult<()> = if settings.symbolic {
-		make_symlink(host, &source, &target, &dst_fs).map_err(|e| {
+	if replace && !filesystem.is_symlink(&dst_fs) && filesystem.is_dir(&dst_fs) {
+		return Err(LnError::Message(format!("{}: cannot overwrite directory", dst.quote())));
+	}
+	let res: LnResult<()> = if let Some(source_fs) = &source_fs {
+		put_link(&filesystem, &dst_fs, replace, |at| filesystem.hard_link(source_fs, at)).map_err(|e| {
+			LnError::Message(format!(
+				"failed to create hard link {} => {}: {}",
+				source.quote(),
+				dst.quote(),
+				strip_errno(&e)
+			))
+		})
+	} else {
+		put_link(&filesystem, &dst_fs, replace, |at| make_symlink(host, &source, &target, at)).map_err(|e| {
 			LnError::Message(format!(
 				"failed to create symbolic link {}: {}",
 				dst.quote(),
 				strip_errno(&e)
 			))
 		})
-	} else {
-		// Hard links dereference their target, so syscalls get the resolved source.
-		let source_fs = host.resolve(&source);
-		let p = if settings.logical && filesystem.is_symlink(&source_fs) {
-			filesystem.canonicalize(&source_fs).map_err(|e| {
-				LnError::Message(format!("failed to access {}: {e}", source.quote()))
-			})?
-		} else {
-			source_fs
-		};
-		match filesystem.hard_link(&p, &dst_fs) {
-			Ok(()) => Ok(()),
-			Err(_) if filesystem.is_dir(&p) => {
-				Err(LnError::FailedToCreateHardLinkDir(source.to_path_buf()).into())
-			},
-			Err(e) => Err(LnError::Message(format!(
-				"failed to create hard link {} => {}: {}",
-				source.quote(),
-				dst.quote(),
-				strip_errno(&e)
-			))),
-		}
 	};
 
 	if let Err(e) = res {
@@ -603,6 +583,41 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 		}
 	}
 	Ok(())
+}
+
+/// Has `make` make a link at `dst`. To `replace` what is there, the link is
+/// made beside it and renamed over it, so that a link that cannot be made
+/// costs nothing.
+fn put_link(
+	fs: &BlockingFs,
+	dst: &Path,
+	replace: bool,
+	make: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+	if !replace {
+		return make(dst);
+	}
+	let mut tries = 0_u32;
+	let beside = loop {
+		let mut name = OsString::from(format!(".ln-{}-{tries}-", std::process::id()));
+		name.push(pi_vfs::file_name(dst).unwrap_or_default());
+		let beside = pi_vfs::with_file_name(dst, &name);
+		match make(&beside) {
+			Ok(()) => break beside,
+			Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+			Err(error) => return Err(error),
+		}
+	};
+	let renamed = fs.rename(&beside, dst).or_else(|_| {
+		// Windows renames nothing over a link to a directory.
+		fs.remove_file(dst)?;
+		fs.rename(&beside, dst)
+	});
+	// Left behind when it failed, or when both names were one file already.
+	if fs.is_symlink(&beside) || fs.exists(&beside) {
+		let _ = fs.remove_file(&beside);
+	}
+	renamed
 }
 
 /// Creates the symbolic link `link` holding the literal text `text`, which
@@ -647,6 +662,28 @@ mod tests {
 		(dir, canon)
 	}
 
+	#[test]
+	fn a_link_that_cannot_be_made_costs_nothing() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		fs::write(root.join("keep"), "x").unwrap();
+		fs::create_dir(root.join("d")).unwrap();
+		for (args, message) in [
+			(&["-f", "none", "keep"][..], "ln: failed to access 'none': No such file or directory\n"),
+			(&["-f", "d", "keep"], "ln: d: hard link not allowed for directory\n"),
+			(&["-sfT", "keep", "d"], "ln: 'd': cannot overwrite directory\n"),
+		] {
+			assert_eq!(run_in(root.to_path_buf(), args), (1, String::new(), message.to_owned()), "{args:?}");
+		}
+		assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "x");
+		assert!(root.join("d").is_dir());
+		fs::write(root.join("new"), "y").unwrap();
+		assert_eq!(run_in(root.to_path_buf(), &["-f", "new", "keep"]).0, 0);
+		assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "y");
+		assert_eq!(run_in(root.to_path_buf(), &["-f", "new", "keep"]).0, 0);
+		assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn relative_symlink_target_is_literal_while_link_path_resolves() {
@@ -673,6 +710,26 @@ mod tests {
 		let (code, stdout, stderr) = run_in(root.clone(), &["-sr", "dir", "sub/link"]);
 		assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "", ""));
 		assert_eq!(fs::read(root.join("sub/link/file")).unwrap(), b"payload");
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn replacing_a_directory_link_keeps_its_backup() {
+		let (_dir, root) = canonical_tempdir();
+		fs::create_dir(root.join("dir_a")).unwrap();
+		fs::create_dir(root.join("dir_b")).unwrap();
+		if let Err(err) = std::os::windows::fs::symlink_dir("dir_a", root.join("cur")) {
+			eprintln!("skipping: cannot create directory symlink: {err}");
+			return;
+		}
+		let (code, stdout, stderr) =
+			run_in(root.clone(), &["-sfn", "--backup=simple", "dir_b", "cur"]);
+		assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "", ""));
+		assert_eq!(fs::read_link(root.join("cur")).unwrap(), PathBuf::from("dir_b"));
+		assert_eq!(fs::read_link(root.join("cur~")).unwrap(), PathBuf::from("dir_a"));
+		let (code, _, stderr) = run_in(root.clone(), &["-sfn", "dir_a", "cur"]);
+		assert_eq!((code, stderr.as_str()), (0, ""));
+		assert_eq!(fs::read_link(root.join("cur")).unwrap(), PathBuf::from("dir_a"));
 	}
 
 	#[cfg(unix)]

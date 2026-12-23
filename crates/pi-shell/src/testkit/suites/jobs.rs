@@ -4,6 +4,8 @@
 //! learns of a stop asynchronously its run had a short `sleep` after the
 //! `kill -STOP`, which the engine does not need.
 
+use bstr::ByteSlice as _;
+
 use crate::testkit::{FakeHost, Fault, run_script};
 
 fn run(src: &str) -> (String, String, i32) {
@@ -200,4 +202,27 @@ fn reported_and_waited_jobs_leave_the_table() {
 fn a_process_substitution_sets_the_last_background_pid() {
 	let (out, ..) = run("read x < <(exit 123); wait $!; echo $?");
 	assert_eq!(out, "123\n");
+}
+
+#[test]
+fn wait_knows_a_process_substitution_started_in_the_same_turn() {
+	let (out, err, _) = run("true > >(read x; exit 5); wait $!; echo $?");
+	assert_eq!((out.as_str(), err.as_str()), ("5\n", ""));
+	let (out, ..) = run("echo hi > >(read x; echo \"got $x\"); wait; echo end");
+	assert_eq!(out, "got hi\nend\n");
+}
+
+#[test]
+fn a_subshell_ends_after_its_output_process_substitutions() {
+	const READ: &str = "read x; for i in 1 2 3; do :; done; echo \"got $x\"";
+	for src in [
+		format!("x=$(echo hi > >({READ})); echo \"[$x]\""),
+		format!("x=$(exec > >({READ}); echo hi); echo \"[$x]\""),
+		format!("f() {{ echo hi > >({READ}); }}; f | {{ read y; echo \"[$y]\"; }}"),
+	] {
+		for fault in [Fault::None, Fault::Snapshot { every: 1 }] {
+			let out = run_script(FakeHost::new(), src.as_bytes(), &[], fault);
+			assert_eq!(out.stdout.to_str_lossy(), "[got hi]\n", "{src}");
+		}
+	}
 }

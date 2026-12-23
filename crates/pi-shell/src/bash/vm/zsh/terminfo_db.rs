@@ -805,6 +805,10 @@ fn cached(term: &[u8], env: &TermEnv<'_>, tgetent: bool) -> Option<Arc<TermInfo>
 /// Windows console ([`find`]).
 const WINDOWS_CONSOLE_ENTRY: &[u8] = include_bytes!("terminfo/xterm-256color");
 
+/// ncurses' compiled `dumb` entry, what `TERM` is set to for a program whose
+/// output is no terminal's.
+const DUMB_ENTRY: &[u8] = include_bytes!("terminfo/dumb");
+
 /// A terminal name of the xterm family (`xterm`, `xterm-256color`,
 /// `xterm-kitty`, …, and the multiplexers that emulate it).
 fn is_xterm_family(term: &[u8]) -> bool {
@@ -831,8 +835,9 @@ fn find(term: &[u8], env: &TermEnv<'_>, tgetent: bool) -> Option<TermInfo> {
 		// xterm's escape sequences (virtual-terminal processing): a name of
 		// the xterm family (what the shell sets, and what terminals that
 		// emulate it export) reads as ncurses' `xterm-256color`. Any other
-		// name (`dumb`, a typo) stays unknown, as without its entry.
+		// name but `dumb` (a typo) stays unknown, as without its entry.
 		None if cfg!(windows) && is_xterm_family(term) => parse(WINDOWS_CONSOLE_ENTRY)?,
+		None if cfg!(windows) && term == b"dumb" => parse(DUMB_ENTRY)?,
 		None => return None,
 	};
 	// `_nc_setupterm` refuses a generic type unless it can address the

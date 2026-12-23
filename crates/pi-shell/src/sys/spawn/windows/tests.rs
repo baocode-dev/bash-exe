@@ -206,6 +206,30 @@ fn our_console_hosts() -> usize {
 	}
 }
 
+/// Set in the process [`alone`] starts.
+const ALONE: &str = "PI_CONSOLE_TEST_ALONE";
+
+/// Whether the caller is to run its body: true in a process that runs only
+/// the test `name`, which this starts and checks when it is not in one. Tests
+/// beside it in one process (`cargo test`) have console hosts too.
+fn alone(name: &str) -> bool {
+	if std::env::var_os(ALONE).is_some() {
+		return true;
+	}
+	let run = std::process::Command::new(std::env::current_exe().unwrap())
+		.args(["--exact", &format!("sys::spawn::windows::tests::{name}"), "--nocapture"])
+		.env(ALONE, "1")
+		.output()
+		.unwrap();
+	let out = String::from_utf8_lossy(&run.stdout);
+	assert!(
+		run.status.success() && out.contains("1 passed"),
+		"{out}{}",
+		String::from_utf8_lossy(&run.stderr)
+	);
+	false
+}
+
 /// Poll `cond` until it holds or `LONG` passes; whether it held.
 fn eventually(mut cond: impl FnMut() -> bool) -> bool {
 	let deadline = Instant::now() + LONG;
@@ -223,6 +247,9 @@ fn eventually(mut cond: impl FnMut() -> bool) -> bool {
 /// closes once the job's last process exits, while the spawner lives on.
 #[test]
 fn an_owned_job_closes_its_console_when_its_last_process_exits() {
+	if !alone("an_owned_job_closes_its_console_when_its_last_process_exits") {
+		return;
+	}
 	let s = spawner(Sessions::Detach, LONG);
 	let mut running = spawn(&s, &ping(), Lineage::default());
 	assert_running(&mut running);
@@ -245,6 +272,9 @@ fn an_owned_job_closes_its_console_when_its_last_process_exits() {
 /// whose console therefore closed) gets a console again instead of failing.
 #[test]
 fn a_stage_joining_an_emptied_owned_job_gets_a_console() {
+	if !alone("a_stage_joining_an_emptied_owned_job_gets_a_console") {
+		return;
+	}
 	let s = spawner(Sessions::Detach, LONG);
 	let mut first = spawn(&s, &cmd("exit 0"), Lineage::default());
 	assert_eq!(wait(&mut first), ExitStatus::Exited(0));
@@ -592,4 +622,62 @@ fn term_kills_a_released_external_at_once() {
 	p.signal(Signal::Term).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Signaled(Signal::Kill));
 	assert!(t0.elapsed() < LONG / 2, "TERM waited for the grace");
+}
+
+#[test]
+fn own_folder_goes_before_wsls_bash() {
+	let path = |entries: &[&str]| {
+		let mut entries: Vec<String> = entries.iter().map(|&entry| entry.to_owned()).collect();
+		super::before_wsl(&mut entries, r"D:\own");
+		entries.join(";")
+	};
+	let apps = r"C:\Users\me\AppData\Local\Microsoft\WindowsApps";
+	assert_eq!(path(&[r"C:\a", apps, r"C:\b"]), format!(r"C:\a;D:\own;{apps};C:\b"));
+	assert_eq!(
+		path(&["C:/Windows/System32/", apps]),
+		format!(r"D:\own;C:/Windows/System32/;{apps}")
+	);
+	// Inherited from a shell that has put it there.
+	assert_eq!(path(&["d:/OWN/", apps]), format!("d:/OWN/;{apps}"));
+	assert_eq!(path(&[r"C:\a"]), r"C:\a");
+}
+
+/// A read the kernel has finished, its completion yet to be delivered, holds
+/// bytes that are in the pipe no more: `v=$(prog)` was empty under load.
+#[test]
+fn bytes_in_a_read_not_delivered_yet_are_counted() {
+	use std::io::Write as _;
+
+	use crate::sys::pump::os::pipe;
+
+	let cx = Context::from_waker(Waker::noop());
+	for _ in 0..2000 {
+		let (mut ours, mut theirs) = pipe(false).unwrap();
+		let mut buf = [0; 16];
+		assert!(ours.poll_read(&cx, &mut buf).is_pending());
+		theirs.write_all(b"data").unwrap();
+		drop(theirs);
+		let counted = loop {
+			if let Poll::Ready(counted) = ours.poll_available(&cx) {
+				break counted.unwrap();
+			}
+			std::thread::yield_now();
+		};
+		assert_eq!(counted, 4);
+		assert!(matches!(ours.poll_read(&cx, &mut buf), Poll::Ready(Ok(4))));
+	}
+}
+
+#[test]
+fn a_program_is_found_without_its_extension() {
+	let dir = tempfile::tempdir().unwrap();
+	let at = |name: &str| dir.path().join(name);
+	std::fs::write(at("tool.exe"), "").unwrap();
+	std::fs::write(at("run.cmd"), "").unwrap();
+	std::fs::write(at("both"), "#!/bin/sh\n").unwrap();
+	std::fs::write(at("both.cmd"), "").unwrap();
+	let named = pi_vfs::posix::without_extension;
+	assert_eq!(named(&at("tool")), Some(at("tool.exe")));
+	assert_eq!(named(&at("run")), Some(at("run.cmd")));
+	assert_eq!([named(&at("both")), named(&at("tool.exe")), named(&at("none"))], [None, None, None]);
 }

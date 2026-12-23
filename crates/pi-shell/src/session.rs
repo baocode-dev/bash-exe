@@ -152,6 +152,9 @@ pub struct RunOptions {
 	/// observer receives units lazily, including persistent function bodies
 	/// only when this command executes them.
 	pub events:         Option<Arc<dyn EventSink>>,
+	/// The session ends with this command, as a `bash -c` process does: its
+	/// `>(…)` get to the end of their input before the command reports.
+	pub last:           bool,
 }
 
 impl RunOptions {
@@ -165,6 +168,7 @@ impl RunOptions {
 			reported_error: None,
 			text_capture:   false,
 			events:         None,
+			last:           false,
 		}
 	}
 }
@@ -673,7 +677,7 @@ impl Driver {
 	/// Run one job to completion and send its outcome.
 	async fn run(&mut self, job: Job) {
 		let Job { options, stdio, cancel, reply } = job;
-		let RunOptions { command, env, cwd, pipe_tap, reported_error, text_capture, events } =
+		let RunOptions { command, env, cwd, pipe_tap, reported_error, text_capture, events, last } =
 			options;
 		self.host.set_pipe_tap(pipe_tap);
 		// A command owns its observer generation, even when successive
@@ -706,7 +710,13 @@ impl Driver {
 		self.shell.reset_root_stdio(&mut self.host);
 		self.children.set_active(true);
 		let mut applied = 0;
+		let mut ended = None;
 		let status = loop {
+			if let Some(status) = ended
+				&& !(last && self.shell.root_has_reader())
+			{
+				break status;
+			}
 			let wanted = cancel.get();
 			if wanted > applied {
 				applied = wanted;
@@ -719,7 +729,12 @@ impl Driver {
 			}
 			self.poll_tools();
 			match self.step(Budget::default()) {
-				Step::Done { run: done, status } if done == run => break status,
+				Step::Done { run: done, status } if done == run => {
+					ended = Some(status);
+					if last {
+						self.shell.close_root_fds();
+					}
+				},
 				Step::Done { run, status } => self.on_done(run, status),
 				Step::Call { id, call } => self.on_call(id, call),
 				Step::Yield => tokio::task::yield_now().await,
@@ -727,7 +742,7 @@ impl Driver {
 				Step::SuspendReady => {},
 				// Unreachable while the run is queued (its `Done` is reported
 				// before `Idle`); end the run rather than spin.
-				Step::Idle => break 1,
+				Step::Idle => break ended.unwrap_or(1),
 			}
 		};
 		if applied > 0 {

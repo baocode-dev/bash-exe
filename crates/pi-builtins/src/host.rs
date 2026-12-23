@@ -56,6 +56,8 @@ use parking_lot::Mutex;
 use pi_vfs::{BlockingFs, Metadata, absolute_path};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(windows)]
+use crate::blocked_read::BlockedReads;
 #[cfg(any(unix, windows))]
 use crate::openfile::DescriptorPath;
 use crate::{
@@ -443,19 +445,39 @@ struct CommandCancel {
 	/// Writes on guarded streams are dropped once cancelled (false for a
 	/// [`Utility::OWNS_CANCELLATION`] utility, which reports its own end).
 	silences: bool,
+	/// The command's blocked pipe reads, which cancelling it ends.
+	#[cfg(windows)]
+	reads:    BlockedReads,
 }
 
 impl CommandCancel {
+	fn new(flag: Arc<AtomicBool>, token: Option<CancellationToken>, silences: bool) -> Self {
+		Self {
+			flag,
+			token,
+			silences,
+			#[cfg(windows)]
+			reads: BlockedReads::default(),
+		}
+	}
+
 	fn fired(&self) -> bool {
 		self.flag.load(Ordering::Relaxed) || self.token.as_ref().is_some_and(CancellationToken::is_cancelled)
 	}
+
+	/// Raises the host's flag and ends the reads that cannot see it.
+	fn fire(&self) {
+		self.flag.store(true, Ordering::Relaxed);
+		#[cfg(windows)]
+		self.reads.end();
+	}
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+struct CancelOnDrop(CommandCancel);
 
 impl Drop for CancelOnDrop {
 	fn drop(&mut self) {
-		self.0.store(true, Ordering::Relaxed);
+		self.0.fire();
 	}
 }
 
@@ -723,6 +745,10 @@ impl pi_vfs::FileHandle for NativeStream {
 	async fn flush(&self) -> io::Result<()> {
 		(&*self.file).flush()
 	}
+
+	fn closes_on_drop(&self) -> bool {
+		true
+	}
 }
 
 /// `/dev/zero` or `/dev/urandom` on Windows: endless zeros or random bytes;
@@ -760,6 +786,10 @@ impl pi_vfs::FileHandle for Device {
 			0,
 			pi_vfs::Permissions::from_mode(0o666),
 		))
+	}
+
+	fn closes_on_drop(&self) -> bool {
+		true
 	}
 }
 
@@ -1962,8 +1992,8 @@ impl ChildEnv {
 /// On unix, when fd 0 is a descriptor whose reads can block (a pipe, FIFO,
 /// terminal, socket or device), reads wait for readiness in short
 /// slices so an abort or `timeout` is observed even when input never arrives on
-/// a blocked pipe. A cancelled read fails with [`pi_vfs::cancelled`], not EOF,
-/// so a utility never reports a result for input it did not finish reading
+/// a blocked pipe; on Windows the cancellation ends a pipe's read. A cancelled
+/// read fails with [`pi_vfs::cancelled`], not EOF, so a utility never reports a result for input it did not finish reading
 /// (`timeout 1 md5sum - < big` printed a checksum of a prefix); it unwinds
 /// rather than leaving a detached thread writing to descriptors the host has
 /// moved on from, and what it says about the error is dropped.
@@ -2039,6 +2069,9 @@ impl Read for Stdin {
 		}
 		match (&self.file, &self.cancel.token) {
 			(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
+			#[cfg(windows)]
+			_ => self.cancel.reads.read(&mut self.file, buf),
+			#[cfg(not(windows))]
 			_ => self.file.read(buf),
 		}
 	}
@@ -2350,7 +2383,7 @@ fn write_to(file: Option<&OpenFile>, text: std::fmt::Arguments<'_>) {
 /// Must be awaited on a tokio runtime: the body runs on a blocking worker.
 pub(crate) async fn run_utility<U: Utility>(invocation: Invocation) -> i32 {
 	let spec = Spec::of_sync::<U>();
-	let Prepared { parsed, mut host, commands, cancel, cancel_flag, _cancel_on_drop } =
+	let Prepared { parsed, mut host, commands, cancel, command_cancel, _cancel_on_drop } =
 		match prepare::<U>(invocation, spec) {
 			Ok(prepared) => prepared,
 			Err(code) => return code,
@@ -2368,14 +2401,14 @@ pub(crate) async fn run_utility<U: Utility>(invocation: Invocation) -> i32 {
 	// (flushing what it already produced) and the blocking task completes.
 	// The blocking thread cannot be dropped, so it is always awaited: no
 	// detached thread keeps writing to the builtin's descriptors.
-	drive(spec, cancel, cancel_flag, commands, async { handle.await.ok() }, false).await
+	drive(spec, cancel, command_cancel, commands, async { handle.await.ok() }, false).await
 }
 
 /// Drives an [`AsyncUtility`] from raw arguments to an exit status, awaiting
 /// its body on the calling task.
 pub(crate) async fn run_async_utility<U: AsyncUtility>(invocation: Invocation) -> i32 {
 	let spec = Spec::of_async::<U>();
-	let Prepared { parsed, mut host, commands, cancel, cancel_flag, _cancel_on_drop } =
+	let Prepared { parsed, mut host, commands, cancel, command_cancel, _cancel_on_drop } =
 		match prepare::<U>(invocation, spec) {
 			Ok(prepared) => prepared,
 			Err(code) => return code,
@@ -2383,7 +2416,7 @@ pub(crate) async fn run_async_utility<U: AsyncUtility>(invocation: Invocation) -
 
 	// On cancel the body is dropped, which cancels whatever it awaits.
 	let body = async { Some(run_caught_async::<U>(parsed, &mut host).await) };
-	drive(spec, cancel, cancel_flag, commands, body, true).await
+	drive(spec, cancel, command_cancel, commands, body, true).await
 }
 
 /// The runner serving a utility's command requests, and the requests.
@@ -2396,7 +2429,7 @@ struct Prepared<P> {
 	host:             Host,
 	commands:         Option<Commands>,
 	cancel:           Option<CancellationToken>,
-	cancel_flag:      Arc<AtomicBool>,
+	command_cancel:   CommandCancel,
 	_cancel_on_drop:  CancelOnDrop,
 }
 
@@ -2433,14 +2466,14 @@ fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepar
 	let runner = invocation.commands.take().filter(|_| spec.runs_commands);
 	let cancel = invocation.cancel.clone();
 	let mut host = build_host(invocation, spec)?;
-	let cancel_flag = host.cancel_flag();
-	let cancel_on_drop = CancelOnDrop(Arc::clone(&cancel_flag));
+	let command_cancel = host.stdin.cancel.clone();
+	let cancel_on_drop = CancelOnDrop(command_cancel.clone());
 	let commands = runner.map(|runner| {
 		let (sender, requests) = flume::unbounded();
 		host.commands = Some(sender);
 		(runner, requests)
 	});
-	Ok(Prepared { parsed, host, commands, cancel, cancel_flag, _cancel_on_drop: cancel_on_drop })
+	Ok(Prepared { parsed, host, commands, cancel, command_cancel, _cancel_on_drop: cancel_on_drop })
 }
 
 /// Awaits `body` (`None` when its task failed) while serving the utility's
@@ -2454,7 +2487,7 @@ fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepar
 async fn drive(
 	spec: Spec,
 	cancel: Option<CancellationToken>,
-	cancel_flag: Arc<AtomicBool>,
+	command_cancel: CommandCancel,
 	mut commands: Option<Commands>,
 	body: impl Future<Output = Option<i32>>,
 	abandon: bool,
@@ -2472,7 +2505,7 @@ async fn drive(
 		tokio::select! {
 			biased;
 			() = &mut cancelled => {
-				cancel_flag.store(true, Ordering::Relaxed);
+				command_cancel.fire();
 				drop(commands.take());
 				if abandon && !spec.owns_cancellation {
 					drain(&mut running).await;
@@ -2647,11 +2680,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 	// One flag, shared: the adapter flips it on cancellation, and a blocked
 	// `Stdin::read` must observe the very same flag or it never wakes.
 	let cancel = Arc::new(AtomicBool::new(false));
-	let command_cancel = CommandCancel {
-		flag: Arc::clone(&cancel),
-		token,
-		silences: !owns_cancellation,
-	};
+	let command_cancel = CommandCancel::new(Arc::clone(&cancel), token, !owns_cancellation);
 
 	let stdout_handle = if checks_stdout_path { output_handle(&stdout) } else { None };
 	// Classified before the SIGPIPE guard wraps them: the guard is an opaque
@@ -2824,11 +2853,7 @@ impl ProcContext {
 			(ShellPaths::default(), blocking.to_async())
 		};
 		let sigpipe = Arc::new(Sigpipe::default());
-		let gate = CommandCancel {
-			flag:     Arc::new(AtomicBool::new(false)),
-			token:    invocation.cancel.clone(),
-			silences: false,
-		};
+		let gate = CommandCancel::new(Arc::new(AtomicBool::new(false)), invocation.cancel.clone(), false);
 		let out = |file: &OpenFile, stream| {
 			async_out_for(file.clone(), stream, Destination::of(file).regular_file, &sigpipe, &gate)
 		};
@@ -3021,7 +3046,7 @@ pub(crate) async fn report_async(file: Option<OpenFile>, text: String) {
 		return;
 	};
 	let sigpipe = Arc::new(Sigpipe::default());
-	let gate = CommandCancel { flag: Arc::new(AtomicBool::new(false)), token: None, silences: false };
+	let gate = CommandCancel::new(Arc::new(AtomicBool::new(false)), None, false);
 	let regular_file = Destination::of(&file).regular_file;
 	let mut out = async_out_for(file, GuardedStream::Stderr, regular_file, &sigpipe, &gate);
 	let _ = out.write_all(text.as_bytes());
@@ -3172,8 +3197,7 @@ mod testing {
 			};
 			let cancel = Arc::new(AtomicBool::new(false));
 			let sigpipe = Arc::new(Sigpipe::default());
-			let command_cancel =
-				CommandCancel { flag: Arc::clone(&cancel), token: None, silences: !owns_cancellation };
+			let command_cancel = CommandCancel::new(Arc::clone(&cancel), None, !owns_cancellation);
 			let stdout = OpenFile::stream(Box::new(MemStream::writer(Arc::clone(&capture.stdout))));
 			let stderr = OpenFile::stream(Box::new(MemStream::writer(Arc::clone(&capture.stderr))));
 			let async_out = async_io.then(|| AsyncStreams {
@@ -3660,6 +3684,10 @@ mod testing {
 		let path = runner.env.get("PATH").map_or(default, String::as_str);
 		std::env::split_paths(path)
 			.map(|dir| runner.cwd.join(dir).join(name))
+			.flat_map(|file| {
+				let exe = cfg!(windows).then(|| file.with_added_extension("exe"));
+				std::iter::once(file).chain(exe)
+			})
 			.find(|candidate| candidate.is_file())
 			.ok_or_else(not_found)
 	}
@@ -3938,7 +3966,7 @@ mod testing {
 			let buf = Arc::new(Mutex::new(Vec::new()));
 			let sigpipe = Arc::new(Sigpipe::default());
 			let cancel =
-				CommandCancel { flag: Arc::new(AtomicBool::new(false)), token: None, silences: true };
+				CommandCancel::new(Arc::new(AtomicBool::new(false)), None, true);
 			let out = async_out_for(
 				OpenFile::stream(Box::new(MemStream::writer(Arc::clone(&buf)))),
 				GuardedStream::Stdout,

@@ -33,9 +33,10 @@ use crate::{
 	},
 	file::{COPY_CHUNK, File},
 	metadata::Metadata,
-	native,
+	names, native,
 	options::{CanonicalizeOptions, DirOptions, OpenOptions, TempOptions},
 	path::{is_virtual_path, join_path},
+	posix,
 	provider::FileSystem,
 	runtime::{CloseTracker, Scope, block_on, offload},
 	types::{FileId, FileTime, NodeKind, Permissions, StatFs, SymlinkKind},
@@ -158,6 +159,12 @@ fn host_mask(scope: &Scope) -> Option<u32> {
 /// on creation, so the new file's mode is set again afterwards: a looser mask
 /// (`umask 000`) must keep the bits the process umask clears.
 fn native_open(scope: &Scope, path: &Path, options: &OpenOptions) -> io::Result<File> {
+	let path = &*names::to_open(path, options.is_create() || options.is_create_new())?;
+	open_masked(scope, path, options).map_err(|error| posix::open_error(path, error))
+}
+
+/// [`native_open`] of a host name.
+fn open_masked(scope: &Scope, path: &Path, options: &OpenOptions) -> io::Result<File> {
 	let Some(mask) = host_mask(scope) else {
 		return native::open(path, options);
 	};
@@ -519,12 +526,18 @@ fn may_access(path: &Path, mode: libc::c_int) -> bool {
 /// (`/dev/zero`, a large sparse file); otherwise it is `std::fs::read`.
 fn native_read(scope: &Scope, path: &Path) -> io::Result<Vec<u8>> {
 	if scope.cancel.is_none() {
-		return std::fs::read(path);
+		return read_all(path);
 	}
 	let mut file = native_open_scoped(scope, path, &read_options())?;
 	let mut contents = Vec::new();
 	io::Read::read_to_end(&mut file, &mut contents)?;
 	Ok(contents)
+}
+
+/// Reads the whole host file at `path`.
+fn read_all(path: &Path) -> io::Result<Vec<u8>> {
+	let path = &*names::to_open(path, false)?;
+	std::fs::read(path).map_err(|error| posix::open_error(path, error))
 }
 
 /// [`native_read`] for async callers. Under a cancellable scope the read runs
@@ -533,7 +546,7 @@ fn native_read(scope: &Scope, path: &Path) -> io::Result<Vec<u8>> {
 /// would hold the very task that cancels it.
 async fn native_read_async(scope: &Scope, path: &Path) -> io::Result<Vec<u8>> {
 	if scope.cancel.is_none() {
-		return std::fs::read(path);
+		return read_all(path);
 	}
 	let (scope, path) = (scope.clone(), path.to_path_buf());
 	offload(move || native_read(&scope, &path)).await
@@ -549,6 +562,7 @@ fn native_create_dir(
 	mode: Option<u32>,
 	recursive: bool,
 ) -> io::Result<()> {
+	let path = &*names::to_create(path)?;
 	let Some(mask) = host_mask(scope) else {
 		return native::create_dir(path, mode, recursive);
 	};
@@ -594,6 +608,7 @@ fn create_dir_all_exact(path: &Path, mode: u32) -> io::Result<()> {
 /// Creates a host node under the facade's creation mask, with exactly its
 /// requested mode less the mask, as in [`native_open`].
 fn native_make_node(scope: &Scope, path: &Path, kind: NodeKind, mode: u32) -> io::Result<()> {
+	let path = &*names::to_create(path)?;
 	let Some(mask) = host_mask(scope) else {
 		return native::make_node(path, kind, mode);
 	};
@@ -887,7 +902,9 @@ impl Fs {
 	) -> io::Result<File> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native_open_scoped_async(&self.scope, path, options).await,
+			Route::Native => native_open_scoped_async(&self.scope, path, options)
+				.await
+				.map_err(posix::error),
 			Route::Provider(provider) => Ok(self
 				.guard(provider.open(path, options))
 				.await?
@@ -950,7 +967,9 @@ impl Fs {
 	pub async fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native_read_async(&self.scope, path).await,
+			Route::Native => native_read_async(&self.scope, path)
+				.await
+				.map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.read(path)).await,
 			Route::Mounted(file) => {
 				let file = mount_open_async(file, &read_options()).await?;
@@ -969,7 +988,9 @@ impl Fs {
 	pub async fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
 		let (path, contents) = (path.as_ref(), contents.as_ref());
 		match self.route(path)? {
-			Route::Native => std::fs::write(path, contents),
+			Route::Native => names::to_open(path, true)
+				.and_then(|path| std::fs::write(path, contents))
+				.map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.write(path, contents)).await,
 			Route::Mounted(file) => {
 				mount_open_async(file, &create_options())
@@ -983,7 +1004,7 @@ impl Fs {
 	pub async fn metadata(&self, path: impl AsRef<Path>) -> io::Result<Metadata> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::metadata(path),
+			Route::Native => native::metadata(path).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.metadata(path)).await,
 			Route::Mounted(file) => file.metadata_async().await,
 		}
@@ -992,7 +1013,7 @@ impl Fs {
 	pub async fn symlink_metadata(&self, path: impl AsRef<Path>) -> io::Result<Metadata> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::symlink_metadata(path),
+			Route::Native => native::symlink_metadata(path).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.symlink_metadata(path)).await,
 			Route::Mounted(file) => file.metadata_async().await,
 		}
@@ -1009,7 +1030,7 @@ impl Fs {
 	pub async fn read_dir(&self, path: impl AsRef<Path>) -> io::Result<ReadDir> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::read_dir(path),
+			Route::Native => native::read_dir(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => {
 				let read_dir = self.guard(provider.read_dir(path)).await?;
 				Ok(read_dir.bind(self.entry_binding(provider, Handle::try_current().ok())))
@@ -1022,7 +1043,9 @@ impl Fs {
 	pub async fn canonicalize(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => std::fs::canonicalize(path),
+			Route::Native => std::fs::canonicalize(names::file(path))
+				.map(names::from_host)
+				.map_err(posix::error),
 			Route::Provider(provider) => {
 				self
 					.guard(provider.canonicalize(path, &CanonicalizeOptions::default()))
@@ -1040,7 +1063,7 @@ impl Fs {
 	) -> io::Result<PathBuf> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::canonicalize_with(path, *options),
+			Route::Native => native::canonicalize_with(path, *options).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.canonicalize(path, options)).await,
 			Route::Mounted(_) => Ok(path.to_path_buf()),
 		}
@@ -1059,7 +1082,9 @@ impl Fs {
 	pub async fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => std::fs::read_link(path),
+			Route::Native => std::fs::read_link(names::file(path))
+				.map(names::from_host)
+				.map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.read_link(path)).await,
 			Route::Mounted(_) => Err(invalid_argument()),
 		}
@@ -1083,7 +1108,9 @@ impl Fs {
 		let path = path.as_ref();
 		let (mode, recursive) = (options.get_mode(), options.is_recursive());
 		match self.route(path)? {
-			Route::Native => native_create_dir(&self.scope, path, mode, recursive),
+			Route::Native => {
+				native_create_dir(&self.scope, path, mode, recursive).map_err(posix::error)
+			},
 			Route::Provider(provider) if recursive => {
 				self.guard(provider.create_dir_all(path, mode)).await
 			},
@@ -1092,10 +1119,11 @@ impl Fs {
 		}
 	}
 
+	/// Removes the file or the link at `path`, a link to a directory too.
 	pub async fn remove_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => std::fs::remove_file(path),
+			Route::Native => native::remove_file(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.remove_file(path)).await,
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1104,7 +1132,7 @@ impl Fs {
 	pub async fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => std::fs::remove_dir(path),
+			Route::Native => std::fs::remove_dir(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.remove_dir(path)).await,
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1113,7 +1141,7 @@ impl Fs {
 	pub async fn remove_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => std::fs::remove_dir_all(path),
+			Route::Native => std::fs::remove_dir_all(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.remove_dir_all(path)).await,
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1124,7 +1152,9 @@ impl Fs {
 	pub async fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 		let (from, to) = (from.as_ref(), to.as_ref());
 		match self.route_pair(from, to)? {
-			PairRoute::Native => std::fs::rename(from, to),
+			PairRoute::Native => names::to_create(to)
+				.and_then(|to| std::fs::rename(names::file(from), to))
+				.map_err(posix::error),
 			PairRoute::Provider(provider) => self.guard(provider.rename(from, to)).await,
 		}
 	}
@@ -1133,7 +1163,9 @@ impl Fs {
 	pub async fn copy(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 		let (from, to) = (from.as_ref(), to.as_ref());
 		match (self.route(from)?, self.route(to)?) {
-			(Route::Native, Route::Native) => std::fs::copy(from, to),
+			(Route::Native, Route::Native) => names::to_open(to, true)
+				.and_then(|to| std::fs::copy(names::file(from), to))
+				.map_err(posix::error),
 			(Route::Mounted(_), _) | (_, Route::Mounted(_)) => {
 				let source = self.open(from).await?;
 				let target = self.create(to).await?;
@@ -1163,7 +1195,9 @@ impl Fs {
 	) -> io::Result<()> {
 		let (original, link) = (original.as_ref(), link.as_ref());
 		match self.route_pair(original, link)? {
-			PairRoute::Native => std::fs::hard_link(original, link),
+			PairRoute::Native => names::to_create(link)
+				.and_then(|link| std::fs::hard_link(names::file(original), link))
+				.map_err(posix::error),
 			PairRoute::Provider(provider) => self.guard(provider.hard_link(original, link)).await,
 		}
 	}
@@ -1182,7 +1216,9 @@ impl Fs {
 	) -> io::Result<()> {
 		let (target, link) = (target.as_ref(), link.as_ref());
 		match self.route(link)? {
-			Route::Native => native::symlink(target, link, kind),
+			Route::Native => names::to_create(link)
+				.and_then(|link| native::symlink(&names::target(target), &link, kind))
+				.map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.symlink(target, link, kind)).await,
 			Route::Mounted(_) => Err(already_exists()),
 		}
@@ -1196,7 +1232,9 @@ impl Fs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::set_permissions(path, permissions),
+			Route::Native => {
+				native::set_permissions(&names::file(path), permissions).map_err(posix::error)
+			},
 			Route::Provider(provider) => {
 				self
 					.guard(provider.set_permissions(path, permissions))
@@ -1218,7 +1256,9 @@ impl Fs {
 		let path = path.as_ref();
 		let (accessed, modified) = (accessed.into(), modified.into());
 		match self.route(path)? {
-			Route::Native => native::set_times(path, accessed, modified, follow),
+			Route::Native => {
+				native::set_times(&names::file(path), accessed, modified, follow).map_err(posix::error)
+			},
 			Route::Provider(provider) => {
 				self
 					.guard(provider.set_times(path, accessed, modified, follow))
@@ -1237,7 +1277,7 @@ impl Fs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::chown(path, uid, gid, follow),
+			Route::Native => native::chown(&names::file(path), uid, gid, follow).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.chown(path, uid, gid, follow)).await,
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1253,7 +1293,9 @@ impl Fs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::access(path, read, write, execute),
+			Route::Native => {
+				native::access(&names::file(path), read, write, execute).map_err(posix::error)
+			},
 			Route::Provider(provider) => {
 				self
 					.guard(provider.access(path, read, write, execute))
@@ -1299,7 +1341,7 @@ impl Fs {
 	pub async fn file_id(&self, path: impl AsRef<Path>, follow: bool) -> io::Result<FileId> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::file_id(path, follow),
+			Route::Native => native::file_id(&names::file(path), follow).map_err(posix::error),
 			Route::Provider(_) => self
 				.metadata_follow(path, follow)
 				.await?
@@ -1322,7 +1364,7 @@ impl Fs {
 	pub async fn link_count(&self, path: impl AsRef<Path>, follow: bool) -> io::Result<u64> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::link_count(path, follow),
+			Route::Native => native::link_count(&names::file(path), follow).map_err(posix::error),
 			Route::Provider(_) => self
 				.metadata_follow(path, follow)
 				.await?
@@ -1340,7 +1382,7 @@ impl Fs {
 	pub async fn allocated_size(&self, path: impl AsRef<Path>) -> io::Result<u64> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::allocated_size(path),
+			Route::Native => native::allocated_size(&names::file(path)).map_err(posix::error),
 			Route::Provider(_) => blocks_to_bytes(&self.metadata(path).await?),
 			Route::Mounted(file) => blocks_to_bytes(&file.metadata_async().await?),
 		}
@@ -1349,7 +1391,7 @@ impl Fs {
 	pub async fn stat_fs(&self, path: impl AsRef<Path>) -> io::Result<StatFs> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::stat_fs(path),
+			Route::Native => native::stat_fs(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.stat_fs(path)).await,
 			Route::Mounted(file) => mount_stat_fs(file),
 		}
@@ -1362,7 +1404,7 @@ impl Fs {
 	) -> io::Result<Vec<OsString>> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native::list_xattr(path, follow),
+			Route::Native => native::list_xattr(&names::file(path), follow).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.list_xattr(path, follow)).await,
 			Route::Mounted(_) => Err(unsupported("listxattr")),
 		}
@@ -1377,7 +1419,7 @@ impl Fs {
 	) -> io::Result<Option<Vec<u8>>> {
 		let (path, name) = (path.as_ref(), name.as_ref());
 		match self.route(path)? {
-			Route::Native => native::get_xattr(path, name, follow),
+			Route::Native => native::get_xattr(&names::file(path), name, follow).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.get_xattr(path, name, follow)).await,
 			Route::Mounted(_) => Err(unsupported("getxattr")),
 		}
@@ -1392,7 +1434,9 @@ impl Fs {
 	) -> io::Result<()> {
 		let (path, name) = (path.as_ref(), name.as_ref());
 		match self.route(path)? {
-			Route::Native => native::set_xattr(path, name, value, follow),
+			Route::Native => {
+				native::set_xattr(&names::file(path), name, value, follow).map_err(posix::error)
+			},
 			Route::Provider(provider) => {
 				self
 					.guard(provider.set_xattr(path, name, value, follow))
@@ -1410,7 +1454,9 @@ impl Fs {
 	) -> io::Result<()> {
 		let (path, name) = (path.as_ref(), name.as_ref());
 		match self.route(path)? {
-			Route::Native => native::remove_xattr(path, name, follow),
+			Route::Native => {
+				native::remove_xattr(&names::file(path), name, follow).map_err(posix::error)
+			},
 			Route::Provider(provider) => self.guard(provider.remove_xattr(path, name, follow)).await,
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1430,7 +1476,7 @@ impl Fs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native_make_node(&self.scope, path, kind, mode),
+			Route::Native => native_make_node(&self.scope, path, kind, mode).map_err(posix::error),
 			Route::Provider(provider) => self.guard(provider.make_node(path, kind, mode)).await,
 			Route::Mounted(_) => Err(already_exists()),
 		}
@@ -1513,7 +1559,7 @@ impl BlockingFs {
 	pub fn open_with(&self, path: impl AsRef<Path>, options: &OpenOptions) -> io::Result<File> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native_open_scoped(&self.fs.scope, path, options),
+			Route::Native => native_open_scoped(&self.fs.scope, path, options).map_err(posix::error),
 			Route::Provider(provider) => {
 				Ok(self.run(provider.open(path, options))?.bind(&self.fs.scope))
 			},
@@ -1574,7 +1620,7 @@ impl BlockingFs {
 	pub fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native_read(&self.fs.scope, path),
+			Route::Native => native_read(&self.fs.scope, path).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.read(path)),
 			Route::Mounted(file) => {
 				let mut contents = Vec::new();
@@ -1592,7 +1638,9 @@ impl BlockingFs {
 	pub fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
 		let (path, contents) = (path.as_ref(), contents.as_ref());
 		match self.fs.route(path)? {
-			Route::Native => std::fs::write(path, contents),
+			Route::Native => names::to_open(path, true)
+				.and_then(|path| std::fs::write(path, contents))
+				.map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.write(path, contents)),
 			Route::Mounted(file) => {
 				io::Write::write_all(&mut mount_open(file, &create_options())?, contents)
@@ -1603,7 +1651,7 @@ impl BlockingFs {
 	pub fn metadata(&self, path: impl AsRef<Path>) -> io::Result<Metadata> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::metadata(path),
+			Route::Native => native::metadata(path).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.metadata(path)),
 			Route::Mounted(file) => file.metadata(),
 		}
@@ -1612,7 +1660,7 @@ impl BlockingFs {
 	pub fn symlink_metadata(&self, path: impl AsRef<Path>) -> io::Result<Metadata> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::symlink_metadata(path),
+			Route::Native => native::symlink_metadata(path).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.symlink_metadata(path)),
 			Route::Mounted(file) => file.metadata(),
 		}
@@ -1629,7 +1677,7 @@ impl BlockingFs {
 	pub fn read_dir(&self, path: impl AsRef<Path>) -> io::Result<ReadDir> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::read_dir(path),
+			Route::Native => native::read_dir(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => {
 				let read_dir = self.run(provider.read_dir(path))?;
 				let runtime = self.runtime.clone().or_else(|| Handle::try_current().ok());
@@ -1643,7 +1691,9 @@ impl BlockingFs {
 	pub fn canonicalize(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => std::fs::canonicalize(path),
+			Route::Native => std::fs::canonicalize(names::file(path))
+				.map(names::from_host)
+				.map_err(posix::error),
 			Route::Provider(provider) => {
 				self.run(provider.canonicalize(path, &CanonicalizeOptions::default()))
 			},
@@ -1659,7 +1709,7 @@ impl BlockingFs {
 	) -> io::Result<PathBuf> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::canonicalize_with(path, *options),
+			Route::Native => native::canonicalize_with(path, *options).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.canonicalize(path, options)),
 			Route::Mounted(_) => Ok(path.to_path_buf()),
 		}
@@ -1677,7 +1727,9 @@ impl BlockingFs {
 	pub fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => std::fs::read_link(path),
+			Route::Native => std::fs::read_link(names::file(path))
+				.map(names::from_host)
+				.map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.read_link(path)),
 			Route::Mounted(_) => Err(invalid_argument()),
 		}
@@ -1695,17 +1747,20 @@ impl BlockingFs {
 		let path = path.as_ref();
 		let (mode, recursive) = (options.get_mode(), options.is_recursive());
 		match self.fs.route(path)? {
-			Route::Native => native_create_dir(&self.fs.scope, path, mode, recursive),
+			Route::Native => {
+				native_create_dir(&self.fs.scope, path, mode, recursive).map_err(posix::error)
+			},
 			Route::Provider(provider) if recursive => self.run(provider.create_dir_all(path, mode)),
 			Route::Provider(provider) => self.run(provider.create_dir(path, mode)),
 			Route::Mounted(_) => Err(already_exists()),
 		}
 	}
 
+	/// Removes the file or the link at `path`, a link to a directory too.
 	pub fn remove_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => std::fs::remove_file(path),
+			Route::Native => native::remove_file(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.remove_file(path)),
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1714,7 +1769,7 @@ impl BlockingFs {
 	pub fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => std::fs::remove_dir(path),
+			Route::Native => std::fs::remove_dir(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.remove_dir(path)),
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1723,7 +1778,7 @@ impl BlockingFs {
 	pub fn remove_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => std::fs::remove_dir_all(path),
+			Route::Native => std::fs::remove_dir_all(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.remove_dir_all(path)),
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1733,7 +1788,9 @@ impl BlockingFs {
 	pub fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 		let (from, to) = (from.as_ref(), to.as_ref());
 		match self.fs.route_pair(from, to)? {
-			PairRoute::Native => std::fs::rename(from, to),
+			PairRoute::Native => names::to_create(to)
+				.and_then(|to| std::fs::rename(names::file(from), to))
+				.map_err(posix::error),
 			PairRoute::Provider(provider) => self.run(provider.rename(from, to)),
 		}
 	}
@@ -1742,7 +1799,9 @@ impl BlockingFs {
 	pub fn copy(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 		let (from, to) = (from.as_ref(), to.as_ref());
 		match (self.fs.route(from)?, self.fs.route(to)?) {
-			(Route::Native, Route::Native) => std::fs::copy(from, to),
+			(Route::Native, Route::Native) => names::to_open(to, true)
+				.and_then(|to| std::fs::copy(names::file(from), to))
+				.map_err(posix::error),
 			(Route::Mounted(_), _) | (_, Route::Mounted(_)) => {
 				let source = self.open(from)?;
 				let target = self.create(to)?;
@@ -1759,7 +1818,9 @@ impl BlockingFs {
 	pub fn hard_link(&self, original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
 		let (original, link) = (original.as_ref(), link.as_ref());
 		match self.fs.route_pair(original, link)? {
-			PairRoute::Native => std::fs::hard_link(original, link),
+			PairRoute::Native => names::to_create(link)
+				.and_then(|link| std::fs::hard_link(names::file(original), link))
+				.map_err(posix::error),
 			PairRoute::Provider(provider) => self.run(provider.hard_link(original, link)),
 		}
 	}
@@ -1777,7 +1838,9 @@ impl BlockingFs {
 	) -> io::Result<()> {
 		let (target, link) = (target.as_ref(), link.as_ref());
 		match self.fs.route(link)? {
-			Route::Native => native::symlink(target, link, kind),
+			Route::Native => names::to_create(link)
+				.and_then(|link| native::symlink(&names::target(target), &link, kind))
+				.map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.symlink(target, link, kind)),
 			Route::Mounted(_) => Err(already_exists()),
 		}
@@ -1791,7 +1854,9 @@ impl BlockingFs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::set_permissions(path, permissions),
+			Route::Native => {
+				native::set_permissions(&names::file(path), permissions).map_err(posix::error)
+			},
 			Route::Provider(provider) => self.run(provider.set_permissions(path, permissions)),
 			Route::Mounted(file) => file.set_permissions(permissions),
 		}
@@ -1808,7 +1873,9 @@ impl BlockingFs {
 		let path = path.as_ref();
 		let (accessed, modified) = (accessed.into(), modified.into());
 		match self.fs.route(path)? {
-			Route::Native => native::set_times(path, accessed, modified, follow),
+			Route::Native => {
+				native::set_times(&names::file(path), accessed, modified, follow).map_err(posix::error)
+			},
 			Route::Provider(provider) => {
 				self.run(provider.set_times(path, accessed, modified, follow))
 			},
@@ -1825,7 +1892,7 @@ impl BlockingFs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::chown(path, uid, gid, follow),
+			Route::Native => native::chown(&names::file(path), uid, gid, follow).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.chown(path, uid, gid, follow)),
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1841,7 +1908,9 @@ impl BlockingFs {
 	) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::access(path, read, write, execute),
+			Route::Native => {
+				native::access(&names::file(path), read, write, execute).map_err(posix::error)
+			},
 			Route::Provider(provider) => self.run(provider.access(path, read, write, execute)),
 			Route::Mounted(_) => mount_access(execute),
 		}
@@ -1875,7 +1944,7 @@ impl BlockingFs {
 	pub fn file_id(&self, path: impl AsRef<Path>, follow: bool) -> io::Result<FileId> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::file_id(path, follow),
+			Route::Native => native::file_id(&names::file(path), follow).map_err(posix::error),
 			Route::Provider(_) => self
 				.metadata_follow(path, follow)?
 				.file_id()
@@ -1895,7 +1964,7 @@ impl BlockingFs {
 	pub fn link_count(&self, path: impl AsRef<Path>, follow: bool) -> io::Result<u64> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::link_count(path, follow),
+			Route::Native => native::link_count(&names::file(path), follow).map_err(posix::error),
 			Route::Provider(_) => self
 				.metadata_follow(path, follow)?
 				.nlink()
@@ -1911,7 +1980,7 @@ impl BlockingFs {
 	pub fn allocated_size(&self, path: impl AsRef<Path>) -> io::Result<u64> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::allocated_size(path),
+			Route::Native => native::allocated_size(&names::file(path)).map_err(posix::error),
 			Route::Provider(_) => blocks_to_bytes(&self.metadata(path)?),
 			Route::Mounted(file) => blocks_to_bytes(&file.metadata()?),
 		}
@@ -1920,7 +1989,7 @@ impl BlockingFs {
 	pub fn stat_fs(&self, path: impl AsRef<Path>) -> io::Result<StatFs> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::stat_fs(path),
+			Route::Native => native::stat_fs(&names::file(path)).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.stat_fs(path)),
 			Route::Mounted(file) => mount_stat_fs(file),
 		}
@@ -1929,7 +1998,7 @@ impl BlockingFs {
 	pub fn list_xattr(&self, path: impl AsRef<Path>, follow: bool) -> io::Result<Vec<OsString>> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native::list_xattr(path, follow),
+			Route::Native => native::list_xattr(&names::file(path), follow).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.list_xattr(path, follow)),
 			Route::Mounted(_) => Err(unsupported("listxattr")),
 		}
@@ -1944,7 +2013,7 @@ impl BlockingFs {
 	) -> io::Result<Option<Vec<u8>>> {
 		let (path, name) = (path.as_ref(), name.as_ref());
 		match self.fs.route(path)? {
-			Route::Native => native::get_xattr(path, name, follow),
+			Route::Native => native::get_xattr(&names::file(path), name, follow).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.get_xattr(path, name, follow)),
 			Route::Mounted(_) => Err(unsupported("getxattr")),
 		}
@@ -1959,7 +2028,9 @@ impl BlockingFs {
 	) -> io::Result<()> {
 		let (path, name) = (path.as_ref(), name.as_ref());
 		match self.fs.route(path)? {
-			Route::Native => native::set_xattr(path, name, value, follow),
+			Route::Native => {
+				native::set_xattr(&names::file(path), name, value, follow).map_err(posix::error)
+			},
 			Route::Provider(provider) => self.run(provider.set_xattr(path, name, value, follow)),
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1973,7 +2044,9 @@ impl BlockingFs {
 	) -> io::Result<()> {
 		let (path, name) = (path.as_ref(), name.as_ref());
 		match self.fs.route(path)? {
-			Route::Native => native::remove_xattr(path, name, follow),
+			Route::Native => {
+				native::remove_xattr(&names::file(path), name, follow).map_err(posix::error)
+			},
 			Route::Provider(provider) => self.run(provider.remove_xattr(path, name, follow)),
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1988,7 +2061,7 @@ impl BlockingFs {
 	pub fn make_node(&self, path: impl AsRef<Path>, kind: NodeKind, mode: u32) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native_make_node(&self.fs.scope, path, kind, mode),
+			Route::Native => native_make_node(&self.fs.scope, path, kind, mode).map_err(posix::error),
 			Route::Provider(provider) => self.run(provider.make_node(path, kind, mode)),
 			Route::Mounted(_) => Err(already_exists()),
 		}

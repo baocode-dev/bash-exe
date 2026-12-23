@@ -54,18 +54,12 @@ pub fn url_root_len(path: &[u8]) -> Option<usize> {
 /// names ([`pi_vfs::msys_drive`] parses it) and `echo x > /tmp/f` writes
 /// the file `cat /tmp/f` reads.
 pub fn msys_drive_path(path: &[u8]) -> Option<BString> {
-	if let Some(rest) = path.strip_prefix(b"/tmp")
-		&& (rest.is_empty() || rest.starts_with(b"/"))
-	{
-		let temp = std::env::temp_dir().to_string_lossy().replace('\\', "/");
-		let mut out = BString::from(temp.trim_end_matches('/'));
-		out.extend_from_slice(rest);
-		return Some(out);
+	// `/dev/null` keeps its name in the engine, which prints it.
+	if path == b"/dev/null" {
+		return None;
 	}
-	let (letter, tail) = pi_vfs::msys_drive(path)?;
-	let mut out = BString::from(vec![letter, b':', b'/']);
-	out.extend_from_slice(tail);
-	Some(out)
+	pi_vfs::posix::alias(path, || std::env::temp_dir().to_string_lossy().into_owned())
+		.map(BString::from)
 }
 
 /// A Windows path without the verbatim prefix `canonicalize` puts on drive
@@ -350,7 +344,11 @@ pub trait File: Send {
 		buf: &mut [u8],
 		delim: Option<u8>,
 	) -> Poll<io::Result<usize>> {
-		let take = if delim.is_some() { buf.len().min(1) } else { buf.len() };
+		let take = if delim.is_some() {
+			buf.len().min(1)
+		} else {
+			buf.len()
+		};
 		self.poll_read(cx, &mut buf[..take])
 	}
 	/// Write a prefix of `buf`. Must not block.

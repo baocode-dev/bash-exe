@@ -42,6 +42,8 @@ struct PsOptions {
 	memory_format:       bool,
 	bsd_syntax:          bool,
 	command_only:        bool,
+	/// `-w`: command lines whole, however long.
+	wide:                bool,
 	running_only:        bool,
 	no_headers:          bool,
 	custom_format:       bool,
@@ -196,15 +198,21 @@ struct PsColumn {
 	field:     PsField,
 	header:    String,
 	min_width: usize,
+	/// Characters shown of a value, a longer one ending in `...`.
+	max_width: usize,
 }
+
+/// What the formats of `ps` show of a command line without `-w`: that of a
+/// `bash -c` holds a whole script. A column `-o` names is never cut.
+const ARGS_WIDTH: usize = 300;
 
 impl PsColumn {
 	fn new(field: PsField) -> Self {
-		Self { field, header: field.header().to_string(), min_width: 0 }
+		Self { field, header: field.header().to_string(), min_width: 0, max_width: usize::MAX }
 	}
 
 	fn with_header(field: PsField, header: &str) -> Self {
-		Self { field, header: header.to_string(), min_width: 0 }
+		Self { field, header: header.to_string(), min_width: 0, max_width: usize::MAX }
 	}
 }
 
@@ -576,7 +584,7 @@ fn parse_ps_flag_group(
 			'j' => options.job_format = true,
 			'v' => options.memory_format = true,
 			'u' if bsd => options.user_format = true,
-			'w' => {},
+			'w' => options.wide = true,
 			'c' => options.command_only = true,
 			'r' if form == FlagForm::Dashed => {
 				options.sort.push(PsSort { field: PsSortField::Cpu, descending: true });
@@ -908,13 +916,32 @@ fn ps_columns(options: &PsOptions) -> Vec<PsColumn> {
 			(PsField::Pid, "PID"),
 			(PsField::Tty, "TTY"),
 			(PsField::CpuTime, "TIME"),
-			(PsField::Args, "CMD"),
+			(PsField::Command, "CMD"),
 		]
 	};
 	columns
 		.into_iter()
-		.map(|(field, header)| PsColumn::with_header(field, header))
+		.map(|(field, header)| {
+			let mut column = PsColumn::with_header(field, header);
+			if matches!(field, PsField::Args) && !options.wide {
+				column.max_width = ARGS_WIDTH;
+			}
+			column
+		})
 		.collect()
+}
+
+/// `value` in at most `width` characters, a longer one ending in `...`.
+fn cut(mut value: String, width: usize) -> String {
+	if value.len() > width && value.chars().count() > width {
+		let end = value
+			.char_indices()
+			.nth(width.saturating_sub(3))
+			.map_or(value.len(), |(at, _)| at);
+		value.truncate(end);
+		value.push_str("...");
+	}
+	value
 }
 
 fn sort_ps_rows(rows: &mut [PsProcessRow], sort: &[PsSort]) {
@@ -990,7 +1017,7 @@ fn render_ps_table(rows: &[PsProcessRow], columns: &[PsColumn], no_headers: bool
 			columns
 				.iter()
 				.map(|column| {
-					render_ps_value(
+					let value = render_ps_value(
 						line,
 						column.field,
 						total_memory,
@@ -998,7 +1025,8 @@ fn render_ps_table(rows: &[PsProcessRow], columns: &[PsColumn], no_headers: bool
 						&terminal_names,
 						&user_names,
 						&group_names,
-					)
+					);
+					cut(value, column.max_width)
 				})
 				.collect()
 		})
@@ -1366,7 +1394,7 @@ fn write_ps_help(mut output: impl Write) -> io::Result<()> {
 		 LIST      select process IDs\n-P, --ppid LIST     select parent process IDs\n-u, --user \
 		 LIST     select effective users\n-U, --User LIST     select real users\n-t, --tty LIST      \
 		 select terminals\n\nOutput:\n-f                  full format\n-l                  long \
-		 format\n-o, --format LIST   custom columns\n--sort LIST     sort by columns; prefix \
+		 format\n-w                  whole command lines (else cut at 300 characters)\n-o, --format LIST   custom columns\n--sort LIST     sort by columns; prefix \
 		 descending keys with '-'\n-r                  sort by CPU usage, highest first\n-m                  \
 		 sort by memory usage, highest first\n--no-headers    omit column headings\n-M                  one \
 		 line per thread (USER PID TT %CPU STAT PRI STIME UTIME COMMAND)\n\nBSD forms such as 'ps \
@@ -1396,6 +1424,25 @@ mod tests {
 		assert_eq!(options.columns[1].header, "USER");
 		assert!(matches!(options.columns[2].field, PsField::Args));
 		assert_eq!(options.columns[2].header, "COMMAND");
+	}
+
+	#[test]
+	fn only_the_formats_of_ps_cut_a_command_line_and_w_does_not() {
+		let width = |args: &[&str]| {
+			let argv: Vec<String> = args.iter().map(ToString::to_string).collect();
+			let Ok(ParsePsResult::Options(options)) = parse_ps_args(&argv, &ShellPaths::default())
+			else {
+				panic!("{args:?}");
+			};
+			ps_columns(&options).last().unwrap().max_width
+		};
+		assert_eq!(width(&["-ef"]), ARGS_WIDTH);
+		assert_eq!(width(&["aux"]), ARGS_WIDTH);
+		for whole in [&["-efww"][..], &["auxww"], &["-eo", "pid,args"], &[]] {
+			assert_eq!(width(whole), usize::MAX, "{whole:?}");
+		}
+		assert_eq!(cut("äbcdef".into(), 5), "äb...");
+		assert_eq!(cut("äbcde".into(), 5), "äbcde");
 	}
 
 	#[test]

@@ -242,6 +242,16 @@ impl Line {
 		&self.bytes[self.at(k)..self.at(k + 1)]
 	}
 
+	/// Drops a `\r` at the end.
+	fn pop_cr(&mut self) {
+		if self.bytes.last() == Some(&b'\r') {
+			self.bytes.pop();
+			if self.wide {
+				self.chars.pop();
+			}
+		}
+	}
+
 	/// Characters `a..b` as text.
 	fn text(&self, a: usize, b: usize) -> BString {
 		BString::from(&self.bytes[self.at(a)..self.at(b)])
@@ -588,14 +598,21 @@ fn read_line(
 		if timed_out {
 			return Ok((st.finish(), Ended::TimedOut));
 		}
-		if ended {
-			return Ok((st.finish(), Ended::Complete));
-		}
-		if eof {
-			return Ok((st.finish(), Ended::Eof));
+		if ended || eof {
+			let mut line = st.finish();
+			if ended && delim == Some(b'\n') && lines_end_with_crlf(ctx, fd) {
+				line.pop_cr();
+			}
+			return Ok((line, if ended { Ended::Complete } else { Ended::Eof }));
 		}
 		part += 1;
 	}
+}
+
+/// Whether the `\r` of a `\r\n` read from `fd` is part of the line end: on
+/// Windows, from a pipe, where it is a program's. A file's bytes are kept.
+pub(super) fn lines_end_with_crlf(ctx: &Ctx<'_, '_>, fd: i32) -> bool {
+	cfg!(windows) && ctx.vp.fds.handle(fd).kind() == Some(FileKind::Pipe)
 }
 
 /// A `read -t` / `TMOUT` value in seconds (decimal fraction allowed) as ns;

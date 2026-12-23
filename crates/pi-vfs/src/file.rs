@@ -76,6 +76,15 @@ pub trait FileHandle: Send + Sync + fmt::Debug + 'static {
 	async fn close(&self) -> io::Result<()> {
 		self.flush().await
 	}
+
+	/// Whether dropping the handle releases it, [`FileHandle::close`] having
+	/// nothing to do or report. Such a handle is released at once where its
+	/// last clone is dropped. Any other is closed by a task of the runtime,
+	/// which a thread waiting for the release (for the end of a pipe) may be
+	/// keeping from running.
+	fn closes_on_drop(&self) -> bool {
+		false
+	}
 }
 
 /// An open file: a host [`std::fs::File`] or a provider [`FileHandle`].
@@ -414,6 +423,9 @@ impl Drop for Shared {
 		let Some(handle) = self.handle.take() else {
 			return;
 		};
+		if handle.closes_on_drop() {
+			return;
+		}
 		// Never block here: a drop may run on a runtime thread whose reactor the
 		// provider needs. Closes go to the runtime and are tracked for
 		// `drain_closes`; only a thread with no runtime at all closes inline.

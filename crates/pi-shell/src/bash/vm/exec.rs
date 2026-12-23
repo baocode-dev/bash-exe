@@ -1586,7 +1586,7 @@ fn read_script_line(
 	let ProbeResult::Input { data, eof, .. } = answer else {
 		return None;
 	};
-	let mut text = data;
+	let mut text: BString = crate::sys::shebang::script_text(data.into()).into();
 	if zhist && !text.is_empty() {
 		match hz::expand(k, cx, vp, &mut sc, &text) {
 			Err(key) => {
@@ -2461,6 +2461,7 @@ pub fn start_zsh_procsub(
 	if !job_control(k, cx, vp) {
 		ignore_async_signals(k, cx, &mut child);
 	}
+	child.reader = output;
 	let vpid = child.vpid;
 	// Not a job: its externals stay in the shell's group, without the
 	// terminal (zsh `ESUB_ASYNC`).
@@ -2610,7 +2611,8 @@ pub fn start_procsub(
 			fds.set(sibling, None);
 		}
 	}
-	let child = vp.child(k, cx.store, Arc::clone(unit), entry, fds);
+	let mut child = vp.child(k, cx.store, Arc::clone(unit), entry, fds);
+	child.reader = output;
 	let vpid = child.vpid;
 	// Not a job: its externals stay in the shell's group, without the
 	// terminal.
@@ -2717,8 +2719,9 @@ pub fn settle_sub(
 		});
 	}
 	// `${| ;}` is `REPLY` as is; the output forms lose trailing newlines.
-	while !value && out.last() == Some(&b'\n') {
-		out.pop();
+	// Windows programs end a line with `\r\n`.
+	while !value && let Some(line) = out.strip_suffix(b"\n") {
+		out.truncate(pi_vfs::posix::chop_cr(line).len());
 	}
 	sc.logs[slot as usize].push(Atom::Sub { out: BString::from(out), status });
 	None

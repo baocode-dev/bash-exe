@@ -176,7 +176,7 @@ fn trimmable(path: &[u8]) -> bool {
 /// so `rmdir e/.` would remove `e` and `rmdir x/..` the working directory.
 #[cfg(windows)]
 fn reject_dot_component(host: &Host, dir: &OsStr) -> io::Result<()> {
-	let is_separator = |byte: &u8| matches!(byte, b'/' | b'\\');
+	let is_separator = |byte: &u8| pi_vfs::posix::is_separator(*byte);
 	let bytes = dir.as_encoded_bytes();
 	let end = bytes.iter().rposition(|byte| !is_separator(byte)).map_or(0, |i| i + 1);
 	let trimmed = &bytes[..end];

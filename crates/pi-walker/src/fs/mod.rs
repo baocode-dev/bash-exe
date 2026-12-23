@@ -275,11 +275,12 @@ impl Fs {
 	/// allocation.
 	pub fn join_into(&self, out: &mut PathBuf, root: &Path, rel: &[u8]) {
 		out.clear();
-		out.push(root);
 		if rel.is_empty() {
+			out.push(root);
 			return;
 		}
 		if pi_vfs::is_virtual_path(root) {
+			out.push(root);
 			for segment in rel
 				.split(|&b| b == b'/')
 				.filter(|segment| !segment.is_empty())
@@ -287,7 +288,16 @@ impl Fs {
 				*out = pi_vfs::child_path(out, &os_name(segment));
 			}
 		} else {
-			out.push(os_name(rel));
+			// Not `PathBuf::push`, which would make `C:name` of a drive and a
+			// name, and read a drive in the name `x:y`.
+			let mut path = std::mem::take(out).into_os_string();
+			path.push(root);
+			let end = path.as_encoded_bytes().last().copied();
+			if end.is_some_and(|end| !pi_vfs::posix::is_separator(end)) {
+				path.push(std::path::MAIN_SEPARATOR_STR);
+			}
+			path.push(os_name(rel));
+			*out = path.into();
 		}
 	}
 }

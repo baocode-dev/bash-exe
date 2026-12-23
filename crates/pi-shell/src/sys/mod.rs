@@ -41,14 +41,16 @@ pub mod pcre;
 #[cfg(unix)]
 pub mod proc;
 mod pump;
-#[cfg(unix)]
-mod ready;
 #[cfg(windows)]
 pub mod python;
+#[cfg(unix)]
+mod ready;
 pub mod regex;
 mod relay;
 pub mod rlimit;
 pub mod shebang;
+#[cfg(windows)]
+pub mod signal;
 #[cfg(unix)]
 pub mod socket;
 mod spawn;
@@ -58,18 +60,18 @@ pub mod user;
 pub mod utmp;
 
 #[cfg(windows)]
-pub(crate) use crate::sys::spawn::break_console_groups;
-#[cfg(windows)]
 pub use crate::sys::spawn::{
 	SET_CONSOLE_CODE_PAGE, reuse_consoles, set_console_code_page_if_asked, use_console_code_page,
 };
+#[cfg(windows)]
+pub(crate) use crate::sys::spawn::{break_console_groups, check_length, cpu_times};
 pub use crate::sys::{
 	fs::{StdFile, StdFs, std_stream},
 	park::Parker,
 	relay::{ByteDecoder, OutputDecoding},
 	spawn::{Exits, Leftover, NativeSpawner, Sessions, SpawnConfig, dispositions_changed},
 };
-pub(crate) use crate::sys::{pump::End, relay::Relays};
+pub(crate) use crate::sys::{pump::End, relay::Relays, spawn::fd_path_at};
 
 /// The C library's `PATH_MAX`, which zsh sizes path buffers by. Windows has
 /// no such limit for the engine's paths, so it takes Linux's.

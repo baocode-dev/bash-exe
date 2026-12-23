@@ -215,7 +215,7 @@ fn pcre_match_condition_in_utf8() {
 		ok("0 hél\n")
 	);
 	assert_eq!(
-		zsh(r#"zmodload zsh/pcre; [[ "héllo" -pcre-match 'h.l' ]]; echo $? $MATCH"#),
+		zsh(r#"LC_ALL=C; zmodload zsh/pcre; [[ "héllo" -pcre-match 'h.l' ]]; echo $? $MATCH"#),
 		ok("1\n")
 	);
 }

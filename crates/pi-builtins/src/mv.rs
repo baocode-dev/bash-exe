@@ -451,6 +451,16 @@ fn handle_two_paths(host: &mut Host, source: &Path, target: &Path, opts: &Option
 		});
 	}
 
+	if changes_case_only(&filesystem, &source_fs, &target_fs) {
+		filesystem.rename(&source_fs, &target_fs).map_err(|e| {
+			MvFailure::Message(format!("cannot move {} to {}: {e}", source.quote(), target.quote()))
+		})?;
+		if opts.verbose {
+			let _ = writeln!(host.stdout, "renamed {} -> {}", source.quote(), target.quote());
+		}
+		return Ok(());
+	}
+
 	let source_is_dir = filesystem.is_dir(&source_fs) && !filesystem.is_symlink(&source_fs);
 	let target_is_dir = if filesystem.is_symlink(&target_fs) {
 		filesystem
@@ -599,6 +609,22 @@ fn assert_not_same_file(
 		);
 	}
 	Ok(())
+}
+
+/// Whether `target` is the name of `source` in other letter case, in a folder
+/// that does not tell them apart: one entry, which a move renames.
+fn changes_case_only(filesystem: &BlockingFs, source: &Path, target: &Path) -> bool {
+	let (Some(from), Some(to)) = (file_name(source), file_name(target)) else {
+		return false;
+	};
+	if from == to || from.to_string_lossy().to_lowercase() != to.to_string_lossy().to_lowercase() {
+		return false;
+	}
+	let (Some(from_dir), Some(to_dir)) = (parent_path(source), parent_path(target)) else {
+		return false;
+	};
+	filesystem.same_file(from_dir, to_dir).unwrap_or(false)
+		&& are_hardlinks_to_same_file(filesystem, source, target)
 }
 
 /// Whether `source` and `target` are hard links to the same file, without

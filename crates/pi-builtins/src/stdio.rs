@@ -33,6 +33,8 @@ use std::{
 
 use parking_lot::Mutex;
 
+#[cfg(windows)]
+use crate::blocked_read::{BlockedReads, EndOnDrop};
 use crate::{host::OutputGate, openfile::OpenFile};
 
 /// Pending bytes at which a regular-file destination is drained before the
@@ -539,8 +541,12 @@ impl Blocking {
 		};
 		let mut scratch = std::mem::take(&mut self.scratch);
 		scratch.resize(buf.len().min(READ_CHUNK), 0);
+		// An abandoned read ends with this future: left alone it would keep a
+		// thread and take input meant for whoever reads the pipe next.
+		let reads = BlockedReads::default();
+		let _end = EndOnDrop(reads.clone());
 		let (file, scratch, result) = tokio::task::spawn_blocking(move || {
-			let result = file.read(&mut scratch);
+			let result = reads.read(&mut file, &mut scratch);
 			(file, scratch, result)
 		})
 		.await

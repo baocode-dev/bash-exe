@@ -33,6 +33,7 @@ bench = false
 async-trait.workspace = true
 chrono = "0.4.44"
 clap = { version = "4.6.0", features = ["cargo", "color", "derive", "env", "wrap_help"] }
+encoding_rs.workspace = true
 fancy-regex.workspace = true
 futures = "0.3.32"
 itertools = "0.14.0"
@@ -86,6 +87,7 @@ regex = "1.11"
 regex-automata = "0.4"
 rustc-hash = "2.1.1"
 self_cell = "1.0.4"
+serde.workspace = true
 serde_json = "1"
 smallvec.workspace = true
 # `jq` evaluates on a grown stack and bounds its recursion by the stack left.
@@ -149,6 +151,8 @@ zstd.workspace = true
 bzip2 = "0.6"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "encoder", "xz"] }
 tar = { version = "0.4.46", default-features = false }
+# `zip` and `unzip` (stand-ins).
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target."cfg(any(unix, windows))".dependencies.tokio]
 version = "1.50.0"
@@ -273,6 +277,8 @@ default = ["utils"]
 "util.sha512sum" = ["util.cksum"]
 "util.shasum" = ["util.cksum"]
 "util.sort" = []
+# What runs when `PATH` has no program of the name: gzip, unzip, patch, xxd, ….
+"util.stand-ins" = ["util.grep", "util.proc-match"]
 "util.stat" = []
 "util.strings" = []
 "util.tac" = []
@@ -366,6 +372,7 @@ utils = [
   "util.sha512sum",
   "util.shasum",
   "util.sort",
+  "util.stand-ins",
   "util.stat",
   "util.strings",
   "util.tac",

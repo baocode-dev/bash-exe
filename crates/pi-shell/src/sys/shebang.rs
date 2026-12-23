@@ -200,6 +200,18 @@ impl OwnedShebang {
 	}
 }
 
+/// The text of a script (a file, a command string, `eval`'s arguments,
+/// standard input) as the parser reads it: on Windows, where editors,
+/// `core.autocrlf` and programs' output have `\r\n`, each of those is a
+/// `\n`, as Git Bash has it for files.
+#[must_use]
+pub fn script_text(text: Vec<u8>) -> Vec<u8> {
+	match pi_vfs::posix::unix_lines(&text) {
+		std::borrow::Cow::Borrowed(_) => text,
+		std::borrow::Cow::Owned(lines) => lines,
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -297,5 +309,14 @@ mod tests {
 		assert!(!has_shebang(&script));
 		assert_eq!(read(&script).unwrap(), None);
 		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	#[cfg(windows)]
+	fn a_script_saved_with_windows_line_ends() {
+		let text = |s: &str| String::from_utf8(script_text(s.into())).unwrap();
+		assert_eq!(text("a\r\nb\r\n"), "a\nb\n");
+		assert_eq!(text("a\rb\r\r\n"), "a\rb\r\n");
+		assert_eq!(text("a\n"), "a\n");
 	}
 }

@@ -230,21 +230,7 @@ pub fn pwd(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 /// `/mnt/c/x` are `C:/x`, `/tmp` the temporary directory.
 fn windows_spelling(dir: &[u8]) -> Vec<u8> {
 	let dir = dir.replace(b"\\", b"/");
-	if let Some((letter, tail)) = pi_vfs::msys_drive(&dir) {
-		let mut out = vec![letter, b':', b'/'];
-		out.extend_from_slice(tail);
-		return out;
-	}
-	#[cfg(windows)]
-	if let Some(rest) = dir.strip_prefix(b"/tmp")
-		&& (rest.is_empty() || rest.starts_with(b"/"))
-	{
-		let temp = std::env::temp_dir().to_string_lossy().replace('\\', "/");
-		let mut out = temp.trim_end_matches('/').as_bytes().to_vec();
-		out.extend_from_slice(rest);
-		return out;
-	}
-	dir
+	crate::bash::fs::msys_drive_path(&dir).map_or(dir, Vec::from)
 }
 
 /// `umask [-p] [-S] [mode]` (octal modes).

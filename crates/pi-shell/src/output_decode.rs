@@ -178,16 +178,16 @@ impl OutputDecoder {
 
 	#[cfg(windows)]
 	fn drain_acp(&mut self, eof: bool) -> String {
-		if self.pending.is_empty() {
-			return String::new();
-		}
-		let len = complete_acp_len(self.fallback_codepage, &self.pending, eof);
-		if len == 0 {
-			return String::new();
-		}
-		let decoded = decode_codepage(self.fallback_codepage, &self.pending[..len], 0)
+		let len = complete_acp_len(self.fallback_codepage, &self.pending);
+		let mut decoded = decode_codepage(self.fallback_codepage, &self.pending[..len], 0)
 			.unwrap_or_else(|| String::from_utf8_lossy(&self.pending[..len]).into_owned());
 		self.pending.drain(..len);
+		// The code page would give a lead byte without its trail as `?`, which
+		// reads like output.
+		if eof && !self.pending.is_empty() {
+			self.pending.clear();
+			decoded.push_str(REPLACEMENT);
+		}
 		decoded
 	}
 }
@@ -422,7 +422,7 @@ impl LineDecoder {
 		let keep = if utf8 {
 			utf8_tail
 		} else {
-			self.held.len() - complete_acp_len(self.codepage, &self.held, false)
+			self.held.len() - complete_acp_len(self.codepage, &self.held)
 		};
 		let end = self.held.len() - keep;
 		let mut text = String::new();
@@ -575,14 +575,14 @@ fn is_dbcs_lead(codepage: u32, byte: u8) -> bool {
 /// back whatever happens to be last is wrong — walk from the start of the
 /// ACP segment instead.
 #[cfg(windows)]
-fn complete_acp_len(codepage: u32, bytes: &[u8], eof: bool) -> usize {
+fn complete_acp_len(codepage: u32, bytes: &[u8]) -> usize {
 	let mut index = 0;
 	while index < bytes.len() {
 		if is_dbcs_lead(codepage, bytes[index]) {
 			if index + 1 < bytes.len() {
 				index += 2;
 			} else {
-				return if eof { bytes.len() } else { index };
+				return index;
 			}
 		} else {
 			index += 1;

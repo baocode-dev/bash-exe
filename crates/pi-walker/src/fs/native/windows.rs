@@ -129,12 +129,50 @@ fn open_path(path: &Path, access: u32) -> io::Result<Handle> {
 		.access_mode(access)
 		.share_mode(SHARE_ALL)
 		.custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-		.open(path)?;
+		.open(pi_vfs::names::to_open(path, false)?)?;
 	Ok(OwnedHandle::from(file))
+}
+
+/// `name` with the characters Windows refuses kept aside
+/// ([`pi_vfs::names`]); `None` when it has none.
+fn host_components(name: &str, spell: fn(&str) -> Option<String>) -> Option<String> {
+	let mut changed = false;
+	let host: Vec<_> = name
+		.split('/')
+		.map(|part| match spell(part) {
+			Some(host) => {
+				changed = true;
+				host.into()
+			},
+			None => std::borrow::Cow::Borrowed(part),
+		})
+		.collect();
+	changed.then(|| host.join("/"))
 }
 
 /// Opens `name` (WTF-8, `/`-separated components) relative to `parent`.
 fn nt_open(
+	s: &mut Scratch,
+	parent: &Handle,
+	name: &[u8],
+	access: u32,
+	options: u32,
+) -> io::Result<Handle> {
+	let Some(text) = std::str::from_utf8(name).ok() else {
+		return nt_open_host(s, parent, name, access, options);
+	};
+	// A name that ends in a dot or a space on the disk itself.
+	if let Some(bare) = host_components(text, pi_vfs::names::bare_component)
+		&& let Ok(handle) = nt_open_host(s, parent, bare.as_bytes(), access, options)
+	{
+		return Ok(handle);
+	}
+	let host = host_components(text, pi_vfs::names::component);
+	nt_open_host(s, parent, host.as_deref().unwrap_or(text).as_bytes(), access, options)
+}
+
+/// [`nt_open`] of a name as the disk has it.
+fn nt_open_host(
 	s: &mut Scratch,
 	parent: &Handle,
 	name: &[u8],
@@ -298,7 +336,7 @@ pub(crate) fn list(
 								.as_chunks::<2>()
 								.0
 								.iter()
-								.map(|&unit| u16::from_le_bytes(unit)),
+								.map(|&unit| pi_vfs::names::unit_from_host(u16::from_le_bytes(unit))),
 						);
 					},
 					file_type,
@@ -391,6 +429,7 @@ pub(crate) fn handle_metadata(h: &Handle) -> io::Result<pi_vfs::Metadata> {
 }
 
 pub(crate) fn stat(s: &mut Scratch, path: &Path, follow: bool) -> io::Result<FileInfo> {
+	let path = &*pi_vfs::names::file(path);
 	if !follow || !path.is_absolute() {
 		return stat_win32(path, follow);
 	}

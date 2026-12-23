@@ -12,6 +12,7 @@ use super::{
 };
 use crate::bash::{
 	diag::Diag,
+	fs::StatKind,
 	host::{ResolveCtx, Resolved, Via},
 	ids::IntrinsicId,
 	pattern::PatOpts,
@@ -19,6 +20,7 @@ use crate::bash::{
 	syntax::AliasLookup,
 	vm::{
 		Cx, Kernel,
+		command::unix_bin_name,
 		exec::mode_of,
 		expand::DEFAULT_IFS,
 		locale,
@@ -421,16 +423,57 @@ fn kinds(
 	}
 	if name.contains(&b'/') {
 		let p = absolute(&ctx.vp.cwd, name);
-		if ctx.probe(Probe::Access { path: p, mode: 4 })? == ProbeResult::Ok(true) {
+		if ctx.probe(Probe::Access { path: p, mode: 4 })? == ProbeResult::Ok(true)
+			|| unix_place(ctx, name)? == Some(StatKind::File)
+		{
 			found.push(Kind::File(name.into()));
 		}
 	} else {
 		let path = search_path(ctx, std_path)?;
 		if let ProbeResult::Path(Some(p)) = ctx.probe(Probe::Path { name: name.into(), path })? {
 			found.push(Kind::File(p));
+		} else if !path_only && found.is_empty() && ctx.cx.host.fallback(BStr::new(name)).is_some() {
+			// The host's own, for want of a program.
+			found.push(Kind::Builtin);
 		}
 	}
 	Ok(found)
+}
+
+/// What `path` is where the system has no such file: a program without its
+/// `.exe`, as Git Bash has it; the folders of Unix's programs, and in them
+/// every command `/usr/bin/NAME` runs as ([`unix_bin_name`]). A script that
+/// tests for a program is told what it gets when it runs it.
+pub(super) fn unix_place(ctx: &mut Ctx<'_, '_>, path: &[u8]) -> Result<Option<StatKind>, Need> {
+	if ctx.k.engine.config().platform != crate::bash::ids::Platform::Windows {
+		return Ok(None);
+	}
+	let folder = path.strip_suffix(b"/").unwrap_or(path);
+	if [b"/bin".as_slice(), b"/usr", b"/usr/bin", b"/usr/local", b"/usr/local/bin"].contains(&folder)
+	{
+		return Ok(Some(StatKind::Dir));
+	}
+	if !path.is_empty() && !path.ends_with(b"/") {
+		let program = absolute(&ctx.vp.cwd, &[path, b".exe"].concat());
+		if let ProbeResult::Stat(Some(stat)) = ctx.probe(Probe::StatPlain { path: program })?
+			&& stat.kind == StatKind::File
+		{
+			return Ok(Some(StatKind::File));
+		}
+	}
+	let Some(name) = unix_bin_name(path) else {
+		return Ok(None);
+	};
+	let rctx = ResolveCtx { has_slash: false, via: Via::Type };
+	let known = match ctx.cx.host.resolve(BStr::new(name), mode_of(ctx.vp), rctx) {
+		Resolved::NotFound => {
+			let path = search_path(ctx, false)?;
+			matches!(ctx.probe(Probe::Path { name: name.into(), path })?, ProbeResult::Path(Some(_)))
+				|| ctx.cx.host.fallback(BStr::new(name)).is_some()
+		},
+		_ => true,
+	};
+	Ok(known.then_some(StatKind::File))
 }
 
 /// `type [-afptP] name …`.

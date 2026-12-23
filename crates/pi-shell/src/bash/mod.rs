@@ -99,3 +99,10 @@ pub use crate::bash::{
 		ShellInit, Step, ToolCall, VprocSel, WakeToken, vproc_layout,
 	},
 };
+
+/// An engine pipe, `(read end, write end)`, for the tests of a host.
+#[cfg(all(test, windows))]
+pub(crate) fn pipe_for_test() -> (FdRef, FdRef) {
+	let (r, w) = mem::pipe();
+	(FdRef::mem(r), FdRef::mem(w))
+}

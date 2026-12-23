@@ -21,6 +21,7 @@
 //! [`TempPurpose::HereDoc`], e.g. for a consumer that must seek).
 
 use std::{
+	borrow::Cow,
 	cell::RefCell,
 	fs::{self, OpenOptions},
 	io::{self, IsTerminal, Read, Seek, Write},
@@ -507,7 +508,12 @@ impl File for StdFile {
 /// than a lookup relative to the process's working directory. On Windows,
 /// `/dev/null` is the null device `NUL` (else `\dev\null` on the current
 /// drive, which does not exist).
-pub fn host_path(p: &[u8]) -> io::Result<&Path> {
+pub fn host_path(p: &[u8]) -> io::Result<Cow<'_, Path>> {
+	spelled_path(p).map(pi_vfs::names::file)
+}
+
+/// [`host_path`], as spelled: before [`pi_vfs::names`] sees to its names.
+fn spelled_path(p: &[u8]) -> io::Result<&Path> {
 	if crate::bash::fs::url_root_len(p).is_some() {
 		return Err(io::Error::from(io::ErrorKind::NotFound));
 	}
@@ -516,6 +522,16 @@ pub fn host_path(p: &[u8]) -> io::Result<&Path> {
 	}
 	p.to_path()
 		.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+/// [`host_path`] of something about to be made.
+fn new_path(p: &[u8]) -> io::Result<Cow<'_, Path>> {
+	spelled_path(p).and_then(pi_vfs::names::to_create)
+}
+
+/// [`host_path`] of a file to open with `flags`.
+fn open_path(p: &[u8], flags: OpenFlags) -> io::Result<Cow<'_, Path>> {
+	spelled_path(p).and_then(|p| pi_vfs::names::to_open(p, flags.contains(OpenFlags::CREATE)))
 }
 
 /// Host path → engine bytes.
@@ -635,8 +651,10 @@ fn open(path: &BStr, flags: OpenFlags, mode: u32, umask: Option<u32>) -> io::Res
 	if let Some(server) = pipe::take(path, flags) {
 		return server;
 	}
-	let path = host_path(path)?;
-	Ok(Box::new(StdFile::opened(create_with_mode(path, flags, mode, umask, false)?, flags)))
+	let path = open_path(path, flags)?;
+	let file = create_with_mode(&path, flags, mode, umask, false)
+		.map_err(|error| pi_vfs::posix::open_error(&path, error))?;
+	Ok(Box::new(StdFile::opened(file, flags)))
 }
 
 /// [`open`] for writing only, without waiting for a FIFO's reader: such a
@@ -651,7 +669,7 @@ fn open_for_writing(
 	umask: Option<u32>,
 ) -> io::Result<Box<dyn File>> {
 	use std::os::fd::AsRawFd;
-	let file = create_with_mode(host_path(path)?, flags, mode, umask, true)?;
+	let file = create_with_mode(&open_path(path, flags)?, flags, mode, umask, true)?;
 	let mut status = if flags.contains(OpenFlags::APPEND) {
 		libc::O_APPEND
 	} else {
@@ -775,6 +793,7 @@ const fn custom_flags(flags: OpenFlags) -> libc::c_int {
 #[cfg(unix)]
 mod fifo {
 	use std::{
+		borrow::Cow,
 		fs::{self, OpenOptions},
 		io,
 		os::unix::fs::{FileTypeExt, OpenOptionsExt},
@@ -925,15 +944,11 @@ fn access(path: &BStr, mode: Access) -> io::Result<()> {
 			};
 		}
 		let p = host_path(path)?;
-		let meta = fs::metadata(p)?;
+		let meta = fs::metadata(&p)?;
 		if mode.contains(Access::WRITE) && meta.permissions().readonly() {
 			return Err(io::ErrorKind::PermissionDenied.into());
 		}
-		if mode.contains(Access::EXEC)
-			&& !meta.is_dir()
-			&& !crate::sys::pathext::Pathext::from_env().has_executable_extension(p)
-			&& !crate::sys::shebang::has_shebang(p)
-		{
+		if mode.contains(Access::EXEC) && !meta.is_dir() && !pi_vfs::posix::is_program(&p) {
 			return Err(io::ErrorKind::PermissionDenied.into());
 		}
 		Ok(())
@@ -950,10 +965,10 @@ impl DirIter for StdDir {
 }
 
 fn read_dir(path: &BStr) -> io::Result<Box<dyn DirIter>> {
-	let entries: Vec<io::Result<DirEntry>> = fs::read_dir(host_path(path)?)?
+	let entries: Vec<io::Result<DirEntry>> = fs::read_dir(&*host_path(path)?)?
 		.map(|e| {
 			e.map(|e| DirEntry {
-				name: BString::from(e.file_name().as_encoded_bytes()),
+				name: BString::from(pi_vfs::names::from_host_name(e.file_name()).into_encoded_bytes()),
 				kind: e.file_type().ok().map(kind_of),
 			})
 		})
@@ -990,7 +1005,7 @@ fn temp(purpose: TempPurpose) -> io::Result<TempNode> {
 }
 
 fn chdir_check(path: &BStr) -> io::Result<()> {
-	if !fs::metadata(host_path(path)?)?.is_dir() {
+	if !fs::metadata(&*host_path(path)?)?.is_dir() {
 		return Err(io::ErrorKind::NotADirectory.into());
 	}
 	access(path, Access::EXEC)
@@ -1244,9 +1259,8 @@ fn stat_entry(path: &Path) -> Option<io::Result<Stat>> {
 	let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
 	// SAFETY: `wide` ends in a NUL it was filled with; `data` is what this
 	// information level writes.
-	let ok = unsafe {
-		GetFileAttributesExW(wide.as_ptr(), GetFileExInfoStandard, (&raw mut data).cast())
-	};
+	let ok =
+		unsafe { GetFileAttributesExW(wide.as_ptr(), GetFileExInfoStandard, (&raw mut data).cast()) };
 	if ok == 0 {
 		let err = io::Error::last_os_error();
 		let missing = err.raw_os_error().is_some_and(|code| {
@@ -1288,7 +1302,7 @@ impl Fs for StdFs {
 	fn stat_plain(&mut self, path: &BStr) -> FsPoll<Stat> {
 		if path.as_bytes() != b"/dev/null"
 			&& let Ok(host) = host_path(path)
-			&& let Some(stat) = stat_entry(host)
+			&& let Some(stat) = stat_entry(&host)
 		{
 			return FsPoll::Ready(stat);
 		}
@@ -1348,11 +1362,11 @@ impl Fs for StdFs {
 			{
 				let host = pi_vfs::BlockingFs::native();
 				let meta = if follow {
-					host.metadata(p)
+					host.metadata(&p)
 				} else {
-					host.symlink_metadata(p)
+					host.symlink_metadata(&p)
 				};
-				stat_with_id(&meta?, Some(p))
+				stat_with_id(&meta?, Some(&p))
 			}
 			#[cfg(not(windows))]
 			if follow {
@@ -1376,14 +1390,14 @@ impl Fs for StdFs {
 		FsPoll::Ready(
 			host_path(path)
 				.and_then(fs::read_link)
-				.map(|p| engine_path(&p)),
+				.map(|p| engine_path(&pi_vfs::names::from_host(p))),
 		)
 	}
 
 	fn realpath(&mut self, path: &BStr) -> FsPoll<BString> {
 		FsPoll::Ready(host_path(path).and_then(fs::canonicalize).map(|p| {
 			// `C:/x`, not `\\?\C:\x`, where both name the file.
-			let p = engine_path(&p);
+			let p = engine_path(&pi_vfs::names::from_host(p));
 			if cfg!(windows) {
 				crate::bash::fs::windows_slash_path(&p, b"")
 			} else {
@@ -1401,11 +1415,11 @@ impl Fs for StdFs {
 	}
 
 	fn unlink(&mut self, path: &BStr) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(fs::remove_file))
+		FsPoll::Ready(spelled_path(path).and_then(|p| pi_vfs::BlockingFs::native().remove_file(p)))
 	}
 
 	fn rename(&mut self, from: &BStr, to: &BStr) -> FsPoll<()> {
-		FsPoll::Ready(host_path(from).and_then(|f| fs::rename(f, host_path(to)?)))
+		FsPoll::Ready(host_path(from).and_then(|f| fs::rename(f, new_path(to)?)))
 	}
 
 	fn symlink(&mut self, target: &BStr, path: &BStr) -> FsPoll<()> {
@@ -1420,7 +1434,7 @@ impl Fs for StdFs {
 	}
 
 	fn link(&mut self, from: &BStr, to: &BStr) -> FsPoll<()> {
-		FsPoll::Ready(host_path(from).and_then(|f| fs::hard_link(f, host_path(to)?)))
+		FsPoll::Ready(host_path(from).and_then(|f| fs::hard_link(f, new_path(to)?)))
 	}
 
 	fn lock(&mut self, path: &BStr) -> FsPoll<Box<dyn File>> {
@@ -1432,7 +1446,7 @@ impl Fs for StdFs {
 	}
 
 	fn mkdir(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::mkdir(p, mode, self.umask)))
+		FsPoll::Ready(new_path(path).and_then(|p| super::fs_ops::mkdir(&p, mode, self.umask)))
 	}
 
 	fn rmdir(&mut self, path: &BStr) -> FsPoll<()> {
@@ -1440,7 +1454,7 @@ impl Fs for StdFs {
 	}
 
 	fn chmod(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chmod(p, mode)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chmod(&p, mode)))
 	}
 
 	fn chown(
@@ -1450,7 +1464,7 @@ impl Fs for StdFs {
 		gid: Option<u32>,
 		follow: bool,
 	) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chown(p, uid, gid, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chown(&p, uid, gid, follow)))
 	}
 
 	fn sync(&mut self) -> FsPoll<()> {
@@ -1459,19 +1473,19 @@ impl Fs for StdFs {
 	}
 
 	fn getxattr(&mut self, path: &BStr, name: &BStr, follow: bool) -> FsPoll<BString> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::getxattr(p, name, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::getxattr(&p, name, follow)))
 	}
 
 	fn setxattr(&mut self, path: &BStr, name: &BStr, value: &[u8], follow: bool) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::setxattr(p, name, value, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::setxattr(&p, name, value, follow)))
 	}
 
 	fn removexattr(&mut self, path: &BStr, name: &BStr, follow: bool) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::removexattr(p, name, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::removexattr(&p, name, follow)))
 	}
 
 	fn listxattr(&mut self, path: &BStr, follow: bool) -> FsPoll<Vec<BString>> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::listxattr(p, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::listxattr(&p, follow)))
 	}
 
 	fn user_db(
@@ -1666,7 +1680,7 @@ mod tests {
 				Poll::Pending => panic!("StdFile reads are ready"),
 			};
 			assert_eq!(&buf[..n], b"x");
-			fs::remove_file(host_path(&path).unwrap()).unwrap();
+			fs::remove_file(&*host_path(&path).unwrap()).unwrap();
 		}
 
 		#[test]
@@ -1689,7 +1703,7 @@ mod tests {
 			));
 			drop(f);
 			assert_eq!(reader.join().unwrap(), "hi");
-			fs::remove_file(host_path(&path).unwrap()).unwrap();
+			fs::remove_file(&*host_path(&path).unwrap()).unwrap();
 		}
 
 		/// `mkfifo f; echo x > f & . f` in one engine thread: both ends live
@@ -1741,7 +1755,7 @@ mod tests {
 				matches!(reader.poll_read(&mut cx, &mut buf), Poll::Ready(Ok(0))),
 				"end of file after the writer closed"
 			);
-			fs::remove_file(host_path(&path).unwrap()).unwrap();
+			fs::remove_file(&*host_path(&path).unwrap()).unwrap();
 		}
 
 		/// `exec 3</etc/passwd; echo foo >&3` (and the same on a pipe's read
@@ -1867,10 +1881,10 @@ mod tests {
 				ready(StdFs::default().open(path.as_bstr(), both, 0)).is_ok(),
 				"O_RDWR never blocks"
 			);
-			fs::remove_file(host_path(&path).unwrap()).unwrap();
+			fs::remove_file(&*host_path(&path).unwrap()).unwrap();
 			let node = ready(StdFs::default().mkfifo_or_temp(TempPurpose::HereDoc)).unwrap();
 			assert!(ready(StdFs::default().open(node.path.as_bstr(), OpenFlags::READ, 0)).is_ok());
-			fs::remove_file(host_path(&node.path).unwrap()).unwrap();
+			fs::remove_file(&*host_path(&node.path).unwrap()).unwrap();
 		}
 	}
 
@@ -1886,7 +1900,7 @@ mod tests {
 			.err()
 			.unwrap();
 		assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-		std::fs::remove_file(host_path(&node.path).unwrap()).unwrap();
+		std::fs::remove_file(&*host_path(&node.path).unwrap()).unwrap();
 	}
 
 	/// A Windows pipe classified as a regular file made the line reader read

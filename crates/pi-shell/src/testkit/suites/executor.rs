@@ -158,7 +158,7 @@ fn command_v_succeeds_when_any_name_is_found() {
 /// A command `PATH` lacks runs the host's stand-in (`Host::fallback`, as
 /// `omp zsh` offers pi's utilities where Windows has no `ls`); `exec` of
 /// it is still not found (a process image cannot be a native), `type`
-/// still answers from `PATH`, and a defined not-found handler (Ubuntu's
+/// tells what runs, and a defined not-found handler (Ubuntu's
 /// `command-not-found`) handles the name instead.
 #[test]
 fn path_misses_run_the_hosts_fallback() {
@@ -170,7 +170,7 @@ fn path_misses_run_the_hosts_fallback() {
 		&[],
 		Fault::None,
 	);
-	assert_eq!(String::from_utf8_lossy(&out.stdout), "7\nuntyped\n");
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "7\nmytool is a shell builtin\n");
 	assert_eq!(out.status, 127);
 	let mut host = FakeHost::new().natives_as_fallback();
 	host.countdown("mytool", 1, 7);

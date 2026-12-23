@@ -52,7 +52,8 @@ const EXTRA: ToolRef = ToolRef(4);
 /// The switch that hands `nohup` to the system binary.
 const NOHUP_OFF: &str = "PI_DISABLE_NOHUP_BUILTIN";
 
-/// The commands pi adds to bash's own builtins, sorted.
+/// The commands pi adds to bash's own builtins, sorted; not those that only
+/// stand in for a missing program ([`ToolConfig::stand_in`]).
 ///
 /// `timeout`, `nohup` and the extras [`ExtrasGate`] offers, in a shell whose
 /// starting environment turns on the switches `on` names ([`flag_on`] of
@@ -61,7 +62,7 @@ const NOHUP_OFF: &str = "PI_DISABLE_NOHUP_BUILTIN";
 pub fn builtins(on: impl Fn(&str) -> bool) -> Vec<&'static str> {
 	let extras = ExtrasGate::from_switches(&on);
 	let mut names: Vec<&'static str> = pi_builtins::extras::extras()
-		.filter(|&(name, kind)| extras.allows(name, kind))
+		.filter(|&(name, kind)| extras.allows(name, kind) && !pi_builtins::extras::is_stand_in(name))
 		.map(|(name, _)| name)
 		.chain(["timeout"])
 		.chain((!on(NOHUP_OFF)).then_some("nohup"))
@@ -123,9 +124,15 @@ impl ToolConfig {
 	}
 
 	/// The extra `name` resolves to when it is an offered extra that runs
-	/// as a task ([`crate::extras::ExtraTask`]).
+	/// as a task ([`crate::extras::ExtraTask`]) ahead of `PATH`.
 	pub fn native_extra(&self, name: &BStr) -> Option<NativeRef> {
-		self.extras.native(name)
+		self.extras.native(name).filter(|_| !is_stand_in(name))
+	}
+
+	/// The extra that runs as `name` when `PATH` has no such program
+	/// ([`pi_builtins::extras::is_stand_in`]).
+	pub fn stand_in(&self, name: &BStr) -> Option<NativeRef> {
+		self.extras.native(name).filter(|_| is_stand_in(name))
 	}
 
 	/// The filesystem extras started now run on.
@@ -135,6 +142,10 @@ impl ToolConfig {
 			.as_ref()
 			.map_or_else(pi_vfs::Fs::native, VfsFs::filesystem)
 	}
+}
+
+fn is_stand_in(name: &BStr) -> bool {
+	name.to_str().is_ok_and(pi_builtins::extras::is_stand_in)
 }
 
 /// The externals spawned in labeled subshell trees: `(label, pid)`.
@@ -557,6 +568,9 @@ mod tests {
 		assert_eq!(plain.lookup("xargs".into()), Some(EXTRA));
 		assert_eq!(plain.lookup("sort".into()), None);
 		assert!(plain.native_extra("sort".into()).is_some());
+		assert!(plain.stand_in("sort".into()).is_none());
+		assert!(plain.native_extra("gzip".into()).is_none());
+		assert!(plain.stand_in("gzip".into()).is_some());
 		let no_nohup = config(&[("PI_DISABLE_NOHUP_BUILTIN", "true")]);
 		assert_eq!(no_nohup.lookup("nohup".into()), None);
 		let no_utils = config(&[("PI_DISABLE_UUTILS_BUILTINS", "1")]);

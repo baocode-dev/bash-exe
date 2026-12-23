@@ -115,6 +115,8 @@ struct Relay {
 	phase:    Phase,
 	/// Bytes the program wrote, once its exit sized them.
 	target:   Option<u64>,
+	/// Whether `target` was looked for.
+	sized:    bool,
 	/// The hold grace, once the drain waits on a held character.
 	grace:    Option<Timer>,
 }
@@ -132,6 +134,7 @@ impl Relay {
 			consumed: 0,
 			phase: Phase::Reading,
 			target: None,
+			sized: false,
 			grace: None,
 		}
 	}
@@ -218,19 +221,30 @@ impl Relay {
 	/// After the program's exit: whether everything it wrote has been
 	/// forwarded. The relay itself goes on to the end of the stream, which a
 	/// process the program left running may hold open.
-	fn drained(&mut self, cx: &Context<'_>) -> bool {
+	fn drained(&mut self, cx: &mut Context<'_>) -> bool {
 		match self.phase {
 			Phase::Done => return true,
 			// The stream ended: drained once its rest is out and flushed.
 			Phase::Finish | Phase::Flush => return false,
 			Phase::Reading => {},
 		}
-		if self.target.is_none() {
+		if !self.sized {
 			// Nothing but this relay reads the pipe, and this task polls it:
 			// what it read and what the pipe holds now are one snapshot. A
 			// pipe that cannot say is forwarded to its end.
-			let waiting = self.pipe.as_mut().map_or(Ok(0), OsPipe::available);
+			let waiting = match &mut self.pipe {
+				Some(pipe) => match pipe.poll_available(cx) {
+					Poll::Ready(waiting) => waiting,
+					Poll::Pending => return false,
+				},
+				None => Ok(0),
+			};
+			self.sized = true;
 			self.target = waiting.ok().map(|n| self.consumed + n as u64);
+			// The count called a read back: forward what there is, and wait
+			// for the rest.
+			let _ = self.poll(cx);
+			return self.drained(cx);
 		}
 		let Some(target) = self.target else {
 			return false;
@@ -335,7 +349,10 @@ impl ExtProc for Relayed {
 
 	fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ProcEvent> {
 		for relay in &mut self.relays {
-			let _ = relay.poll(cx);
+			// One about to be sized starts no read meanwhile.
+			if self.status.is_none() || relay.sized || relay.phase != Phase::Reading {
+				let _ = relay.poll(cx);
+			}
 		}
 		let status = if let Some(status) = self.status {
 			status

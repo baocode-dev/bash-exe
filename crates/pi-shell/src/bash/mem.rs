@@ -187,7 +187,7 @@ impl File for PipeReader {
 	}
 
 	fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
-		Err(io::Error::from_raw_os_error(29))
+		Err(io::ErrorKind::NotSeekable.into())
 	}
 
 	fn kind(&self) -> FileKind {
@@ -233,7 +233,7 @@ impl File for PipeWriter {
 	}
 
 	fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
-		Err(io::Error::from_raw_os_error(29))
+		Err(io::ErrorKind::NotSeekable.into())
 	}
 
 	fn kind(&self) -> FileKind {
@@ -575,7 +575,7 @@ impl File for Capture {
 	}
 
 	fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
-		Err(io::Error::from_raw_os_error(29))
+		Err(io::ErrorKind::NotSeekable.into())
 	}
 
 	fn kind(&self) -> FileKind {

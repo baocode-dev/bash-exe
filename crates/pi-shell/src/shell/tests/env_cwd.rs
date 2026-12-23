@@ -226,7 +226,7 @@ async fn msys_drive_paths_reach_the_drive_for_every_consumer() {
 	.await;
 	assert_eq!(result.exit_code, Some(0), "{output}");
 	let lines: Vec<&str> = output.lines().map(str::trim_end).collect();
-	let pwd = dir.path().display().to_string();
+	let pwd = dir.path().display().to_string().replace('\\', "/");
 	assert_eq!(lines, ["test", "read line", "exec", pwd.as_str()]);
 	assert_eq!(
 		std::fs::read_to_string(dir.path().join("out.txt")).expect("redirected output"),

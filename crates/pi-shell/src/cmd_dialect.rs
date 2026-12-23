@@ -133,6 +133,9 @@ impl Program {
 /// Whether `args` (the arguments after the command name) are written for the
 /// Windows program `name` shadows: see the module documentation.
 pub fn speaks_shadowed_program(name: &[u8], args: &[impl AsRef<[u8]>]) -> bool {
+	if name == b"expand" {
+		return args.iter().any(|arg| is_for_expand_exe(arg.as_ref()));
+	}
 	let Some(program) = PROGRAMS.iter().find(|p| p.name.as_bytes() == name) else {
 		return false;
 	};
@@ -161,6 +164,17 @@ pub fn is_switch(name: &[u8], arg: &[u8]) -> bool {
 		.iter()
 		.find(|p| p.name.as_bytes() == name)
 		.is_some_and(|p| p.switch(arg).is_some())
+}
+
+/// Whether `arg` is for `EXPAND.EXE`, which unpacks cabinets: `-R`, `-D`,
+/// `-F:FILES` (GNU's has only `-i`, `-t` and `-NUM`), `/?`, or a packed file
+/// (`x.cab`, `setup.ex_`).
+fn is_for_expand_exe(arg: &[u8]) -> bool {
+	let arg = arg.to_ascii_lowercase();
+	matches!(arg.as_slice(), b"-r" | b"-d" | b"/r" | b"/d" | b"/?")
+		|| arg.starts_with(b"-f:")
+		|| arg.starts_with(b"/f:")
+		|| (!arg.starts_with(b"-") && (arg.ends_with(b".cab") || arg.ends_with(b"_")))
 }
 
 /// GNU option or `find` expression syntax: `-x`, `--x`, `(`, `)`, `!`.
@@ -200,6 +214,9 @@ mod tests {
 			"sort /+3 in.txt",
 			"find /off x f.txt g.txt",
 			"find /?",
+			"expand -R x.dl_ out",
+			"expand a.cab -F:* out",
+			"expand -d a.cab",
 		] {
 			assert!(speaks(line), "{line}");
 		}
@@ -228,6 +245,9 @@ mod tests {
 			"whoami",
 			"whoami /us",
 			"hostname /a",
+			"expand -t 4 a.txt",
+			"expand -i a.txt",
+			"expand",
 			"ls /c",
 		] {
 			assert!(!speaks(line), "{line}");

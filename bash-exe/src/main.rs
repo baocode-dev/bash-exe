@@ -73,6 +73,8 @@ fn main() -> ExitCode {
 /// - Python reads and writes UTF-8 (`PYTHONUTF8=1`), not the ANSI code page,
 ///   unless `PYTHONUTF8` or `PYTHONIOENCODING` says otherwise.
 /// - `SHELL` is this bash, unless set: what `"$SHELL" -c …` runs.
+/// - `HOME` is the user's folder, unless set, as Git Bash has it: scripts in
+///   any language read it.
 #[cfg(windows)]
 fn prepare_windows() {
 	let Ok(exe) = env::current_exe() else { return };
@@ -85,6 +87,11 @@ fn prepare_windows() {
 		}
 		if env::var_os("SHELL").is_none() {
 			env::set_var("SHELL", exe.to_string_lossy().replace('\\', "/"));
+		}
+		if env::var_os("HOME").is_none_or(|home| home.is_empty())
+			&& let Some(home) = env::var_os("USERPROFILE")
+		{
+			env::set_var("HOME", home.to_string_lossy().replace('\\', "/"));
 		}
 	}
 }
@@ -143,12 +150,13 @@ impl CommandLine {
 			.into_iter()
 			.collect::<Option<Vec<_>>>()?
 			.into_iter();
-		Some(Self {
-			command: operands.next()?,
-			options,
-			name: operands.next(),
-			args: operands.collect(),
-		})
+		let command = operands.next()?;
+		let name = operands.next();
+		let mut args: Vec<_> = operands.collect();
+		if command.contains("__CLAUDE_CC_COMMAND_TEXT_PIECE") {
+			undo_msys_escapes(&mut args);
+		}
+		Some(Self { command, options, name, args })
 	}
 
 	/// `bash ARGS…` as a command line, for a script or a `-c` with options
@@ -222,6 +230,37 @@ impl CommandLine {
 		script.push_str(&self.command);
 		script
 	}
+}
+
+/// Claude Code hands over a command too long for one argument in pieces, and
+/// runs it only when their checksum is right. It writes them for Git Bash,
+/// whose start-up code reads two backslashes as one even where no `"` follows:
+/// `n` of them arrive here as `2n - 1`. An even run says that the pieces were
+/// not written so, and all stay as they are.
+fn undo_msys_escapes(pieces: &mut [String]) {
+	let mut undone = Vec::with_capacity(pieces.len());
+	for piece in &*pieces {
+		let mut text = String::with_capacity(piece.len());
+		let mut rest = piece.as_str();
+		while let Some(at) = rest.find('\\') {
+			text.push_str(&rest[..at]);
+			let after = rest[at..].trim_start_matches('\\');
+			let run = rest.len() - at - after.len();
+			// Before a `"` both rules are the same.
+			let keep = if after.starts_with('"') {
+				run
+			} else if run % 2 == 1 {
+				run.div_ceil(2)
+			} else {
+				return;
+			};
+			text.extend(std::iter::repeat_n('\\', keep));
+			rest = after;
+		}
+		text.push_str(rest);
+		undone.push(text);
+	}
+	pieces.clone_from_slice(&undone);
 }
 
 /// [text] in single quotes, for the shell to read back as it is.
@@ -330,6 +369,16 @@ mod tests {
 		assert_eq!(line.script(), "set -e; true");
 		assert_eq!(parse(&["-lc", "true"]).unwrap().command, "true");
 		assert_eq!(parse(&["--login", "-c", "--", "-x"]).unwrap().command, "-x");
+	}
+
+	#[test]
+	fn pieces_from_claude_code_lose_the_backslashes_added_for_git_bash() {
+		let args = |command, piece| parse(&["-c", command, "bash", " x ", piece]).unwrap().args;
+		let join = r#"for __CLAUDE_CC_COMMAND_TEXT_PIECE in "$@"; do :; done"#;
+		assert_eq!(args(join, r#" a\b c\\\d e\\\\\f "g\\" h "#), [" x ", r#" a\b c\\d e\\\f "g\\" h "#]);
+		// Written by the usual rule, or by another program.
+		assert_eq!(args(join, r" c\\d e\\\f "), [" x ", r" c\\d e\\\f "]);
+		assert_eq!(args(":", r" c\\\d "), [" x ", r" c\\\d "]);
 	}
 
 	#[test]

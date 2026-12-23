@@ -512,7 +512,7 @@ async fn run_shell_command_stdio(
 	};
 	let mut command = options.command.clone();
 	ensure_trailing_newline_for_heredoc(&mut command);
-	let run = scope.run_options(command, cwd, None);
+	let run = RunOptions { last: true, ..scope.run_options(command, cwd, None) };
 	let mut result = session
 		.session
 		.run_with(run, stdio, cancel_token.clone())
@@ -1150,6 +1150,7 @@ impl CommandScope<'_> {
 				.trace
 				.as_ref()
 				.map(|trace| Arc::clone(trace) as Arc<dyn crate::bash::EventSink>),
+			last: false,
 		}
 	}
 }

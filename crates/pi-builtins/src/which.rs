@@ -42,7 +42,11 @@ impl Utility for WhichCli {
 		let search_path = host.var("PATH").unwrap_or_default().to_owned();
 		let mut missing = false;
 		for name in &self.names {
-			let found = locate(host, &search_path, name, self.all);
+			let mut found = locate(host, &search_path, name, self.all);
+			// A tool of the shell's own has no file; by this name it runs.
+			if found.is_empty() && cfg!(windows) && runs_in_process(name) {
+				found.push(PathBuf::from(format!("/usr/bin/{name}")));
+			}
 			missing |= found.is_empty();
 			if !self.silent {
 				for path in found {
@@ -54,10 +58,15 @@ impl Utility for WhichCli {
 	}
 }
 
+/// Whether the shell runs `name` itself where no file has it.
+fn runs_in_process(name: &str) -> bool {
+	matches!(name, "bash" | "sh" | "nohup") || crate::extras::kind(name).is_some()
+}
+
 /// The executables `name` stands for: itself when it contains a directory
 /// separator, else the matches in the `search_path` directories, in order
 /// (only the first unless `all`). Directories never match.
-fn locate(host: &Host, search_path: &str, name: &str, all: bool) -> Vec<PathBuf> {
+pub(crate) fn locate(host: &Host, search_path: &str, name: &str, all: bool) -> Vec<PathBuf> {
 	let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
 	if name.contains(separators) {
 		return runnable(host.fs(), &host.resolve(name)).into_iter().collect();

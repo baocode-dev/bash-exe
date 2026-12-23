@@ -194,7 +194,7 @@ pub fn read_script(
 	if first_line.contains(&0) {
 		return Err(ScriptError::new(dollar0, &path, "cannot execute binary file", 126));
 	}
-	Ok((path, text))
+	Ok((path, crate::sys::shebang::script_text(text)))
 }
 
 /// zsh 5.9 `setupshin`: the script operand as given (not a directory).
@@ -262,7 +262,8 @@ pub fn input(
 	let argv0 = args.dollar0_in(env);
 	match &args.input {
 		invocation::Input::Command(cmd) => {
-			Ok(Input { source: cmd.to_vec(), origin: Origin::Command, argv0, args: args.args.clone() })
+			let source = crate::sys::shebang::script_text(cmd.to_vec());
+			Ok(Input { source, origin: Origin::Command, argv0, args: args.args.clone() })
 		},
 		invocation::Input::Script(script) => {
 			let (path, source) = read_script(args, script, env)?;

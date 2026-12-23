@@ -82,7 +82,7 @@ impl Utility for Tee {
 		};
 
 		match tee(&options, host) {
-			Ok(()) => 0,
+			Ok(all) => i32::from(!all),
 			Err(err) => {
 				let _ = writeln!(host.stderr, "tee: {err}");
 				1
@@ -91,7 +91,8 @@ impl Utility for Tee {
 	}
 }
 
-fn tee(options: &Options, host: &mut Host) -> io::Result<()> {
+/// Whether all could be written; what could not is reported by name.
+fn tee(options: &Options, host: &mut Host) -> io::Result<bool> {
 	let mut writers = Vec::with_capacity(options.files.len() + 1);
 	writers.push(NamedWriter {
 		name:  OsString::from("standard output"),
@@ -115,7 +116,7 @@ fn tee(options: &Options, host: &mut Host) -> io::Result<()> {
 					options.output_error.as_ref(),
 					Some(OutputErrorMode::Exit | OutputErrorMode::ExitNoPipe)
 				) {
-					return Err(err);
+					return Ok(false);
 				}
 			},
 		}
@@ -131,15 +132,12 @@ fn tee(options: &Options, host: &mut Host) -> io::Result<()> {
 		|| close_result.is_err()
 		|| output.error_occurred()
 	{
-		Err(
-			copy_result
-				.err()
-				.or_else(|| flush_result.err())
-				.or_else(|| close_result.err())
-				.unwrap_or_else(|| Error::other("output error")),
-		)
+		match copy_result.err().or_else(|| flush_result.err()).or_else(|| close_result.err()) {
+			Some(error) => Err(error),
+			None => Ok(false),
+		}
 	} else {
-		Ok(())
+		Ok(true)
 	}
 }
 

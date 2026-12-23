@@ -52,7 +52,7 @@ pub use windows::{
 	SET_CONSOLE_CODE_PAGE, reuse_consoles, set_console_code_page_if_asked, use_console_code_page,
 };
 #[cfg(windows)]
-pub(crate) use windows::{break_console_groups, has_console_groups};
+pub(crate) use windows::{break_console_groups, check_length, cpu_times, has_console_groups};
 
 #[cfg(unix)]
 use self::unix as imp;
@@ -341,6 +341,21 @@ impl fmt::Debug for NativeSpawner {
 			.field("config", &self.shared.config)
 			.finish_non_exhaustive()
 	}
+}
+
+/// Where `arg` names `word` (`/dev/fd/N`) whole, not as the start of a
+/// longer number (`/dev/fd/63` for `/dev/fd/6`).
+pub(crate) fn fd_path_at(arg: &[u8], word: &[u8]) -> Option<usize> {
+	let mut from = 0;
+	while let Some(i) = bstr::ByteSlice::find(&arg[from..], word) {
+		let at = from + i;
+		let end = at + word.len();
+		if !arg.get(end).is_some_and(u8::is_ascii_digit) {
+			return Some(at);
+		}
+		from = end;
+	}
+	None
 }
 
 /// Direction of a stream as seen from the child.

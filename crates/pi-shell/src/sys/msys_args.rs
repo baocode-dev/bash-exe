@@ -12,14 +12,20 @@
 //!   takes a drive's root spelled that way.
 //! - `/tmp` and `/tmp/x` → the temporary directory, `/` separated.
 //! - `//x` → `/x`, when no other `/` follows (`//server/share` stays).
+//! - `/dev/null` → `nul`.
 //! - The value of `--name=PATH`, `name=PATH`, and of a one-letter option
-//!   `-XPATH` (`-I/c/include`), converted as a whole argument is.
+//!   `-XPATH` (`-I/c/include`), converted as a whole argument is, and the file
+//!   of `@PATH` (`curl -d @/c/x`, `-F f=@/c/x`).
+//! - A `:`-separated list of such paths → `;`-separated. One with any other
+//!   entry is none: `docker run -v /c/src:/app` gets `C:/src:/app`.
 //!
 //! Anything else is passed as written: Windows switches (`/s`, `/nologo`),
 //! URLs, relative paths, and POSIX paths with nothing behind them here
-//! (`/usr/bin`, `/dev/null`). As in Git Bash, `MSYS_NO_PATHCONV` (set, not
-//! empty) turns it off, and `MSYS2_ARG_CONV_EXCL` lists `;`-separated
-//! prefixes of arguments to leave alone (`*` for all).
+//! (`/usr/bin`). So are, unlike in Git Bash, paths of another system: all of
+//! `wsl`'s arguments, and `/tmp` and `/dev/null` in the command `ssh`,
+//! `docker exec` and the like run there ([`Foreign`]). As in Git Bash,
+//! `MSYS_NO_PATHCONV` (set, not empty) turns it off, and `MSYS2_ARG_CONV_EXCL`
+//! lists `;`-separated prefixes of arguments to leave alone (`*` for all).
 
 use std::borrow::Cow;
 
@@ -90,8 +96,8 @@ pub(crate) fn convert<'a>(
 		}
 		return Cow::Borrowed(arg);
 	}
-	if let Some(path) = path(arg, paths) {
-		return Cow::Owned(path);
+	if let Some(converted) = value(arg, paths) {
+		return Cow::Owned(converted);
 	}
 	// `--name=PATH`, `name=PATH`.
 	if let Some(eq) = arg.find('=') {
@@ -100,7 +106,7 @@ pub(crate) fn convert<'a>(
 			&& name
 				.bytes()
 				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-		if is_name && let Some(path) = path(&arg[eq + 1..], paths) {
+		if is_name && let Some(path) = value(&arg[eq + 1..], paths) {
 			return Cow::Owned(format!("{}{path}", &arg[..=eq]));
 		}
 		return Cow::Borrowed(arg);
@@ -110,12 +116,88 @@ pub(crate) fn convert<'a>(
 	if bytes.len() > 2
 		&& bytes[0] == b'-'
 		&& bytes[1].is_ascii_alphabetic()
-		&& bytes[2] == b'/'
-		&& let Some(path) = path(&arg[2..], paths)
+		&& matches!(bytes[2], b'/' | b'@')
+		&& let Some(path) = value(&arg[2..], paths)
 	{
 		return Cow::Owned(format!("{}{path}", &arg[..2]));
 	}
 	Cow::Borrowed(arg)
+}
+
+/// `text` converted as a whole: `PATH`, `@PATH` or a list of paths.
+fn value(text: &str, paths: &dyn Paths) -> Option<String> {
+	if let Some(file) = text.strip_prefix('@') {
+		return path(file, paths).map(|path| format!("@{path}"));
+	}
+	if text == "/dev/null" {
+		return Some("nul".to_owned());
+	}
+	for separator in [':', ';'] {
+		if text.contains(separator)
+			&& let Some(entries) = text
+				.split(separator)
+				.map(|entry| path(entry, paths))
+				.collect::<Option<Vec<_>>>()
+		{
+			return Some(entries.join(";"));
+		}
+	}
+	path(text, paths)
+}
+
+/// Programs whose arguments are, in part, for another system.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Foreign {
+	/// None of them: a Windows program.
+	No,
+	/// All of them: `wsl`.
+	All,
+	/// Those of the command it runs there, `/tmp` and `/dev/null` among
+	/// them; drives are this system's still.
+	Command,
+}
+
+impl Foreign {
+	/// What `argv`, a run of the program named `argv[0]`, passes on.
+	pub(crate) fn of<'a>(name: &str, mut args: impl Iterator<Item = &'a str>) -> Self {
+		let mut runs = |words: &[&str]| args.by_ref().take(8).any(|arg| words.contains(&arg));
+		match name.to_ascii_lowercase().trim_end_matches(".exe") {
+			"wsl" => Self::All,
+			"ssh" => Self::Command,
+			"docker" | "podman" | "nerdctl" | "kubectl" if runs(&["exec", "run"]) => Self::Command,
+			"adb" if runs(&["shell"]) => Self::Command,
+			_ => Self::No,
+		}
+	}
+
+	/// Whether `arg`, which follows `before`, is left as written. The value
+	/// of an option (`-i /tmp/key`) is this system's, but `sh -c`'s.
+	pub(crate) fn keeps(self, before: &str, arg: &str) -> bool {
+		match self {
+			Self::No => false,
+			Self::All => true,
+			Self::Command => {
+				let theirs = arg == "/dev/null" || arg == "/tmp" || arg.starts_with("/tmp/");
+				theirs && !arg.contains(':') && (!before.starts_with('-') || before == "-c")
+			},
+		}
+	}
+}
+
+/// The value of variable `name` as Git Bash would pass it to a Windows
+/// program: a POSIX path as a Windows one, a `:`-separated list of them
+/// `;`-separated. None: as it is.
+pub(crate) fn convert_value(
+	name: &str,
+	value: &str,
+	paths: &dyn Paths,
+	exclusions: &Exclusions,
+) -> Option<String> {
+	if !value.starts_with('/') || exclusions.excludes(&format!("{name}=")) {
+		return None;
+	}
+	let converted: Option<Vec<String>> = value.split(':').map(|entry| path(entry, paths)).collect();
+	converted.map(|entries| entries.join(";"))
 }
 
 /// The Windows spelling of the POSIX path `text`, or `None` when it is none
@@ -216,7 +298,10 @@ mod tests {
 	fn the_rest_stays() {
 		for arg in [
 			"/usr/bin",
-			"/dev/null",
+			"/dev/nullx",
+			"@/usr/x",
+			"@scope/pkg",
+			"user@host:/c/x",
 			"https://example.com/c/x",
 			"src/c/x",
 			"C:/x",
@@ -228,6 +313,51 @@ mod tests {
 		] {
 			assert_eq!(convert_all(arg), arg);
 		}
+	}
+
+	#[test]
+	fn lists_files_and_the_null_device() {
+		assert_eq!(convert_all("/c/a:/d/b"), "C:/a;D:/b");
+		assert_eq!(convert_all("--path=/c/a:/d/b"), "--path=C:/a;D:/b");
+		assert_eq!(convert_all("/c/a;/d/b"), "C:/a;D:/b");
+		assert_eq!(convert_all("/c/src:/app"), "C:/src:/app");
+		assert_eq!(convert_all("/c/src/a.rs:12"), "C:/src/a.rs:12");
+		assert_eq!(convert_all("@/c/x"), "@C:/x");
+		assert_eq!(convert_all("file=@/c/x"), "file=@C:/x");
+		assert_eq!(convert_all("-d@/c/x"), "-d@C:/x");
+		assert_eq!(convert_all("/dev/null"), "nul");
+		assert_eq!(convert_all("UserKnownHostsFile=/dev/null"), "UserKnownHostsFile=nul");
+	}
+
+	#[test]
+	fn arguments_for_another_system() {
+		let of = |line: &str| {
+			let mut words = line.split(' ');
+			Foreign::of(words.next().unwrap(), words)
+		};
+		assert!(of("WSL.exe ls /mnt/c/x") == Foreign::All);
+		assert!(of("docker exec c cat /tmp/x") == Foreign::Command);
+		assert!(of("docker cp c:/x /tmp/x") == Foreign::No);
+		assert!(of("ssh host ls /tmp") == Foreign::Command);
+		assert!(of("curl -o /tmp/x") == Foreign::No);
+		assert!(Foreign::Command.keeps("cat", "/tmp/x"));
+		assert!(Foreign::Command.keeps("-c", "/tmp/x"));
+		assert!(!Foreign::Command.keeps("-i", "/tmp/key"));
+		assert!(!Foreign::Command.keeps("x", "/tmp/a:/b"));
+		assert!(!Foreign::Command.keeps("x", "/c/a"));
+	}
+
+	#[test]
+	fn variables() {
+		let value = |value| convert_value("P", value, &Fake, &Exclusions::new(None, None));
+		assert_eq!(value("/c/x").as_deref(), Some("C:/x"));
+		assert_eq!(value("/c/x:/d/y").as_deref(), Some("C:/x;D:/y"));
+		for stays in ["/c/x:rel", "/usr/lib", "/c", "C:/x", "x:/c/y", ""] {
+			assert_eq!(value(stays), None, "{stays}");
+		}
+		let raw = Exclusions::new(None, Some("P="));
+		assert_eq!(convert_value("P", "/c/x", &Fake, &raw), None);
+		assert_eq!(convert_value("PP", "/c/x", &Fake, &raw).as_deref(), Some("C:/x"));
 	}
 
 	#[test]

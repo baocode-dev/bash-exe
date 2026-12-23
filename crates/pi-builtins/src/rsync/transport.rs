@@ -569,6 +569,9 @@ struct PipeState {
 	armed:         bool,
 	/// While armed: the length of the first write since, all its read returns.
 	boundary:      Option<usize>,
+	/// Every byte written in this direction, while a test records them.
+	#[cfg(test)]
+	recorded:      Option<Vec<u8>>,
 }
 
 /// The reader end's [`ReadProbe`].
@@ -659,6 +662,10 @@ impl Write for PipeWriter {
 			if room > 0 {
 				let n = room.min(buf.len());
 				state.buf.extend(&buf[..n]);
+				#[cfg(test)]
+				if let Some(recorded) = &mut state.recorded {
+					recorded.extend_from_slice(&buf[..n]);
+				}
 				if state.armed && state.boundary.is_none() {
 					state.boundary = Some(n);
 				}
@@ -712,9 +719,64 @@ pub(crate) fn local_pair(cancel: Arc<AtomicBool>) -> (Connection, Connection) {
 		|| Arc::new(Pipe { state: Mutex::new(PipeState::default()), changed: Condvar::new() });
 	let to_server = new_pipe();
 	let to_client = new_pipe();
+	#[cfg(test)]
+	recording::track(&to_server, &to_client);
 	let client = half(&cancel, &ConnCtl::default(), &to_client, &to_server);
 	let server = half(&cancel, &ConnCtl::default(), &to_server, &to_client);
 	(client, server)
+}
+
+/// What local transfers put on their in-process connections, for tests: taken
+/// where the pipes are written, so independent of the session's counters.
+#[cfg(test)]
+pub(crate) mod recording {
+	use std::cell::RefCell;
+	use std::marker::PhantomData;
+	use std::sync::Arc;
+
+	use super::{Pipe, lock};
+
+	thread_local! {
+		/// The pipes (to the server, to the client) made on this thread, the
+		/// client's, since recording started.
+		static PIPES: RefCell<Option<Vec<[Arc<Pipe>; 2]>>> = const { RefCell::new(None) };
+	}
+
+	/// Records on the thread that made it until dropped.
+	pub(crate) struct Recording(PhantomData<*mut ()>);
+
+	pub(crate) fn start() -> Recording {
+		PIPES.set(Some(Vec::new()));
+		Recording(PhantomData)
+	}
+
+	pub(super) fn track(to_server: &Arc<Pipe>, to_client: &Arc<Pipe>) {
+		PIPES.with_borrow_mut(|pipes| {
+			if let Some(pipes) = pipes {
+				let pair = [Arc::clone(to_server), Arc::clone(to_client)];
+				for pipe in &pair {
+					lock(&pipe.state).recorded = Some(Vec::new());
+				}
+				pipes.push(pair);
+			}
+		});
+	}
+
+	impl Recording {
+		/// The bytes to the server and to the client of the one transfer run
+		/// since the last call.
+		pub(crate) fn take(&mut self) -> [Vec<u8>; 2] {
+			let pipes = PIPES.with_borrow_mut(|pipes| std::mem::take(pipes.as_mut().unwrap()));
+			let [pair] = &pipes[..] else { panic!("{} transfers", pipes.len()) };
+			pair.each_ref().map(|pipe| lock(&pipe.state).recorded.take().unwrap())
+		}
+	}
+
+	impl Drop for Recording {
+		fn drop(&mut self) {
+			PIPES.set(None);
+		}
+	}
 }
 
 /// Reader over a child's stdout pipe on Windows, where anonymous pipes cannot

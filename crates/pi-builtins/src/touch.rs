@@ -46,13 +46,7 @@ enum TouchError {
 
 fn io_error(error: &std::io::Error) -> String {
 	if error.raw_os_error().is_some() {
-		match error.kind() {
-			ErrorKind::NotFound => "No such file or directory".into(),
-			ErrorKind::PermissionDenied => "Permission denied".into(),
-			ErrorKind::AlreadyExists => "Already exists".into(),
-			ErrorKind::WouldBlock => "Would block".into(),
-			_ => error.to_string().split(" (os error ").next().unwrap_or_default().into(),
-		}
+		crate::host::strip_errno(error)
 	} else {
 		error.to_string()
 	}
@@ -561,7 +555,7 @@ fn touch_file(
 				.to_string_lossy()
 				.chars()
 				.next_back()
-				.is_some_and(|last| last == std::path::MAIN_SEPARATOR);
+				.is_some_and(|last| last == '/' || last == std::path::MAIN_SEPARATOR);
 			let error = if is_directory {
 				io_context(
 					Error::other("No such file or directory"),
@@ -741,7 +735,7 @@ fn parse_date(ref_zoned: Zoned, s: &str, time_zone: &TimeZone) -> Result<SystemT
 	//
 	if let Ok(parsed) = strtime::parse(format::POSIX_LOCALE, s)
 		.and_then(|tm| tm.to_datetime())
-		.and_then(|dt| TimeZone::UTC.to_zoned(dt))
+		.and_then(|dt| time_zone.to_zoned(dt))
 	{
 		return Ok(SystemTime::from(parsed.timestamp()));
 	}
@@ -753,14 +747,18 @@ fn parse_date(ref_zoned: Zoned, s: &str, time_zone: &TimeZone) -> Result<SystemT
 		format::YYYYMMDDHHMMS,
 		format::YYYYMMDDHHMMSS,
 		format::YYYY_MM_DD_HH_MM,
-		format::YYYYMMDDHHMM_OFFSET,
 	] {
 		if let Ok(parsed) = strtime::parse(fmt, s)
 			.and_then(|tm| tm.to_datetime())
-			.and_then(|dt| TimeZone::UTC.to_zoned(dt))
+			.and_then(|dt| time_zone.to_zoned(dt))
 		{
 			return Ok(SystemTime::from(parsed.timestamp()));
 		}
+	}
+	if let Ok(at) =
+		strtime::parse(format::YYYYMMDDHHMM_OFFSET, s).and_then(|tm| tm.to_timestamp())
+	{
+		return Ok(SystemTime::from(at));
 	}
 
 	// "Equivalent to %Y-%m-%d (the ISO 8601 date format). (C99)"
@@ -1015,12 +1013,25 @@ mod tests {
 	fn date_sets_times_to_fixed_utc_instant() {
 		let (_dir, root) = canonical_tempdir();
 		let (code, capture) =
-			run_util::<Touch>(&["-d", "2001-02-03 04:05:06", "f"], "", &root);
+			run_util::<Touch>(&["-d", "2001-02-03 04:05:06Z", "f"], "", &root);
 		assert_eq!(code, 0);
 		assert_eq!(capture.err(), "");
 		let (atime, mtime) = times_of(&root.join("f"));
 		assert_eq!(unix_seconds(mtime), 981_173_106);
 		assert_eq!(unix_seconds(atime), 981_173_106);
+	}
+
+	#[test]
+	fn date_without_a_zone_is_local_time() {
+		let (_dir, root) = canonical_tempdir();
+		let (code, _) = run_util::<Touch>(&["-d", "2001-02-03 04:05:06", "f"], "", &root);
+		assert_eq!(code, 0);
+		let local = jiff::civil::date(2001, 2, 3)
+			.at(4, 5, 6, 0)
+			.to_zoned(jiff::tz::TimeZone::system())
+			.unwrap();
+		let expected = local.timestamp().as_second() as u64;
+		assert_eq!(unix_seconds(times_of(&root.join("f")).1), expected);
 	}
 
 	#[test]

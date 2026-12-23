@@ -79,23 +79,74 @@ fn append_arg(out: &mut Vec<u16>, arg: &str, force_quotes: bool) {
 	}
 }
 
+/// Append `argv[0]`, always quoted.
+fn append_program(out: &mut Vec<u16>, prog: &str) -> Result<(), CmdlineError> {
+	if prog.contains('"') {
+		return Err(CmdlineError::QuoteInProgram { name: prog.to_owned() });
+	}
+	out.push(u16::from(b'"'));
+	push_str(out, prog);
+	out.push(u16::from(b'"'));
+	Ok(())
+}
+
 /// The command line for `argv` (`argv[0]` first, always quoted), without a
-/// trailing NUL.
+/// trailing NUL. The program is spelled with `\`: `cmd.exe` looks for its
+/// switches in all of the line, and finds `/c` in
+/// `C:/Windows/System32/cmd.exe`.
 pub fn command_line<A: AsRef<[u8]>>(argv: &[A]) -> Result<Vec<u16>, CmdlineError> {
 	let mut out = Vec::new();
 	let mut args = argv.iter();
 	if let Some(prog) = args.next() {
-		let prog = text(prog.as_ref().as_bstr())?;
-		if prog.contains('"') {
-			return Err(CmdlineError::QuoteInProgram { name: prog.to_owned() });
-		}
-		out.push(u16::from(b'"'));
-		push_str(&mut out, prog);
-		out.push(u16::from(b'"'));
+		append_program(&mut out, &text(prog.as_ref().as_bstr())?.replace('/', "\\"))?;
 	}
 	for arg in args {
 		out.push(u16::from(b' '));
 		append_arg(&mut out, text(arg.as_ref().as_bstr())?, false);
+	}
+	Ok(out)
+}
+
+/// Append one argument for a program on the MSYS2 or Cygwin runtime. Started
+/// by a program that is not, it takes its command line apart as if typed at a
+/// prompt: `*`, `?`, `[`, `{`, `(`, `~` and `@file` outside quotes are
+/// expanded, both kinds of quotes quote, and within them `\\` is `\`.
+fn append_msys_arg(out: &mut Vec<u16>, mut arg: &str) {
+	let plain = !arg.is_empty()
+		&& !arg.starts_with(['~', '@'])
+		&& !arg.contains([' ', '\t', '\r', '\n', '?', '*', '[', '"', '\'', '(', ')', '{', '}']);
+	if plain {
+		push_str(out, arg);
+		return;
+	}
+	// In a word that starts with a drive `\` escapes nothing, not even a
+	// quote: the letter goes in quotes of its own.
+	if let [letter, b':', ..] = arg.as_bytes()
+		&& letter.is_ascii_alphabetic()
+	{
+		push_str(out, &format!("'{}'", &arg[..1]));
+		arg = &arg[1..];
+	}
+	out.push(u16::from(b'"'));
+	for unit in arg.encode_utf16() {
+		if unit == u16::from(b'\\') || unit == u16::from(b'"') {
+			out.push(u16::from(b'\\'));
+		}
+		out.push(unit);
+	}
+	out.push(u16::from(b'"'));
+}
+
+/// [`command_line`] for a program on the MSYS2 or Cygwin runtime (Git's
+/// `usr/bin`).
+pub fn msys_command_line<A: AsRef<[u8]>>(argv: &[A]) -> Result<Vec<u16>, CmdlineError> {
+	let mut out = Vec::new();
+	if let Some(prog) = argv.first() {
+		append_program(&mut out, text(prog.as_ref().as_bstr())?)?;
+	}
+	for arg in argv.iter().skip(1) {
+		out.push(u16::from(b' '));
+		append_msys_arg(&mut out, text(arg.as_ref().as_bstr())?);
 	}
 	Ok(out)
 }
@@ -307,6 +358,11 @@ mod tests {
 	#[test]
 	fn unrepresentable_arguments_are_refused() {
 		assert_eq!(command_line(&["p", "a\0b"]), Err(CmdlineError::Nul));
+		assert_eq!(
+			String::from_utf16(&command_line(&["C:/Windows/System32/cmd.exe", "/c"]).unwrap())
+				.unwrap(),
+			r#""C:\Windows\System32\cmd.exe" /c"#
+		);
 		assert!(matches!(command_line(&["p\"q"]), Err(CmdlineError::QuoteInProgram { .. })));
 		assert!(matches!(
 			command_line(&[&b"p"[..], &b"\xff"[..]]),
@@ -345,6 +401,20 @@ mod tests {
 			batch_command_line(b"C:\\s\\".as_bstr(), &[] as &[&str]),
 			Err(CmdlineError::BatchName { .. })
 		));
+	}
+
+	#[test]
+	fn msys_programs_get_their_arguments_whole() {
+		let line = |arg: &str| {
+			let line = msys_command_line(&["p", arg]).unwrap();
+			String::from_utf16(&line).unwrap()
+		};
+		assert_eq!(line(r"a\b"), r#""p" a\b"#);
+		assert_eq!(line("*.txt"), r#""p" "*.txt""#);
+		assert_eq!(line(r"s/\(a\)/b/"), r#""p" "s/\\(a\\)/b/""#);
+		assert_eq!(line("say \"x\""), r#""p" "say \"x\"""#);
+		assert_eq!(line(r"C:\a b"), r#""p" 'C'":\\a b""#);
+		assert_eq!(line(""), r#""p" """#);
 	}
 
 	#[test]

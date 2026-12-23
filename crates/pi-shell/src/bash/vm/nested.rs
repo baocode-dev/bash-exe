@@ -117,7 +117,7 @@ pub fn start(
 	// What the shell reads: `-c`, the script (bash's `open_shell_script`
 	// messages and statuses) or its standard input.
 	let (src, stdin, origin) = match &args.input {
-		Input::Command(cmd) => (cmd.clone(), false, "c"),
+		Input::Command(cmd) => (crate::sys::shebang::script_text(cmd.to_vec()).into(), false, "c"),
 		Input::Stdin => (BString::default(), true, "s"),
 		Input::Script(name) => {
 			let path = probe::absolute(&vp.cwd, name);
@@ -130,7 +130,7 @@ pub fn start(
 						let text = message(&dollar0, name, b"cannot execute binary file");
 						return reply(vp, 2, text, 126);
 					}
-					(text, false, "")
+					(crate::sys::shebang::script_text(text.into()).into(), false, "")
 				},
 				Ok(ProbeResult::Bytes(Err(msg))) if msg.as_slice() == b"Is a directory" => {
 					return reply(vp, 2, message(&dollar0, name, &msg), 126);

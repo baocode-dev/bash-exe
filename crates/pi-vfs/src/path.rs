@@ -286,6 +286,16 @@ fn push_url(base: &Path, spelled: &OsStr) -> PathBuf {
 	out.into()
 }
 
+/// The separator to go on with after `path`: `\\` where it has one (a Windows
+/// spelling, or `\\\\?\\`, which takes no other), else `/`.
+fn separator_of(path: &Path) -> &'static str {
+	if cfg!(windows) && path.as_os_str().as_encoded_bytes().contains(&b'\\') {
+		"\\"
+	} else {
+		"/"
+	}
+}
+
 fn ends_with_separator(path: &Path) -> bool {
 	let bytes = path.as_os_str().as_encoded_bytes();
 	bytes
@@ -296,9 +306,8 @@ fn ends_with_separator(path: &Path) -> bool {
 /// URL-aware [`Path::join`].
 ///
 /// A URL, rooted, or prefixed `rel` replaces `base` (as with `Path::join`),
-/// except a Windows drive-relative `rel` (`C:`, `C:name`), which resolves
-/// against `base` on the same drive and against the drive root otherwise,
-/// never against the process's per-drive working directory.
+/// except a Windows drive-relative `rel`: `C:` is the drive's root, never the
+/// process's per-drive working directory, and `x:y` a file of that name.
 /// Under a URL `base`, each component of the raw relative path becomes one
 /// percent-encoded segment ([`encode_segment`]) joined with `/`, so
 /// `scheme://` is never collapsed; a trailing separator is kept.
@@ -310,6 +319,20 @@ pub fn join_path(base: &Path, rel: &Path) -> PathBuf {
 		return joined;
 	}
 	if !is_virtual_path(base) {
+		let prefix = |path: &Path| match path.components().next() {
+			Some(Component::Prefix(prefix)) => Some(prefix.kind().is_verbatim()),
+			_ => None,
+		};
+		// Windows reads no `/`, `.` or `..` in a `\\?\` path: `Path::join`
+		// resolves them there.
+		if cfg!(windows)
+			&& !base.is_empty()
+			&& !rel.has_root()
+			&& prefix(rel).is_none()
+			&& prefix(base) != Some(true)
+		{
+			return join_name(base, rel.as_os_str());
+		}
 		return base.join(rel);
 	}
 	if rel.has_root() || matches!(rel.components().next(), Some(Component::Prefix(_))) {
@@ -339,47 +362,51 @@ pub fn join_path(base: &Path, rel: &Path) -> PathBuf {
 	push_url(base, &spelled)
 }
 
-/// Joins a Windows drive-relative `rel` (`C:`, `C:name`) lexically; `None`
-/// for any other `rel`. Left to Win32, it would resolve against the process's
-/// per-drive cwd instead of the shell's. On `base`'s drive the remainder joins
-/// onto `base` (`C:` is `base` itself); otherwise (another drive, a URL
-/// `base`) onto that drive's root `X:\`.
+/// `rel` in `base` where [`Path::join`] reads a drive in it: `C:` is the root
+/// of the drive; `x:y` is a file of that name, as the shell and Git Bash have
+/// it, not the `y` of drive `X:`.
 fn join_drive_relative(base: &Path, rel: &Path) -> Option<PathBuf> {
 	let mut components = rel.components();
 	let Some(Component::Prefix(prefix)) = components.next() else {
 		return None;
 	};
-	let Prefix::Disk(drive) = prefix.kind() else {
+	if !matches!(prefix.kind(), Prefix::Disk(_)) {
 		return None;
-	};
+	}
 	if rel.has_root() {
 		return None;
 	}
-	let same_drive = matches!(
-		base.components().next(),
-		Some(Component::Prefix(base_prefix))
-			if matches!(base_prefix.kind(), Prefix::Disk(d) | Prefix::VerbatimDisk(d) if d.eq_ignore_ascii_case(&drive))
-	);
-	let mut out = if same_drive {
-		base.to_path_buf()
-	} else {
-		let mut root = OsString::from(prefix.as_os_str());
-		root.push("\\");
-		PathBuf::from(root)
-	};
-	let rest = components.as_path();
-	if !rest.is_empty() {
-		out.push(rest);
+	if !components.as_path().is_empty() {
+		return Some(join_name(base, rel.as_os_str()));
 	}
-	Some(out)
+	let mut root = OsString::from(prefix.as_os_str());
+	root.push("\\");
+	Some(root.into())
 }
 
-/// Path of the directory entry named `name` (raw) inside `dir`: host
-/// directories use [`Path::join`]; URL directories append one
-/// percent-encoded segment. [`crate::DirEntry::file_name`] keeps the raw name.
-pub fn child_path(dir: &Path, name: &OsStr) -> PathBuf {
+/// `name` in `dir`. Unlike [`Path::join`] on Windows it reads no drive in a
+/// name `x:y`, makes `C:/name` of the drive `C:`, and goes on with the
+/// separator of `dir`.
+fn join_name(dir: &Path, name: &OsStr) -> PathBuf {
 	if is_virtual_path(dir) {
-		push_url(dir, &encode_segment(name))
+		return push_url(dir, &encode_segment(name));
+	}
+	let mut out = OsString::from(dir.as_os_str());
+	if !ends_with_separator(dir) {
+		out.push(separator_of(dir));
+	}
+	out.push(name);
+	out.into()
+}
+
+/// Path of the directory entry named `name` (raw) inside `dir`; URL directories
+/// append one percent-encoded segment. [`crate::DirEntry::file_name`] keeps the
+/// raw name.
+pub fn child_path(dir: &Path, name: &OsStr) -> PathBuf {
+	if dir.is_empty() {
+		name.into()
+	} else if is_virtual_path(dir) || cfg!(windows) {
+		join_name(dir, name)
 	} else {
 		dir.join(name)
 	}

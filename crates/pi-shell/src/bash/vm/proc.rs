@@ -76,6 +76,8 @@ pub struct Vproc {
 	/// Open process-substitution fds: `(frame depth, fd)`, the depth being
 	/// the frame count when the op that opened it ran.
 	pub procsubs:      Vec<(u32, i32)>,
+	/// This vproc is a `>(…)` of its parent, which ends only after it.
+	pub reader:        bool,
 	/// Coprocesses not reaped yet.
 	pub coprocs:       Vec<Coproc>,
 	/// `set -o` states saved by `local -` in functions that returned, to

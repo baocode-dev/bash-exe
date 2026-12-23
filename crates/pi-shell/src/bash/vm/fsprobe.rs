@@ -135,11 +135,11 @@ impl FsErr {
 
 /// The C `errno` of `err` (0: unknown).
 fn errno_of(err: &io::Error, text: &[u8]) -> i32 {
-	if let Some(code) = err.raw_os_error() {
-		return code;
-	}
 	#[cfg(unix)]
 	{
+		if let Some(code) = err.raw_os_error() {
+			return code;
+		}
 		use io::ErrorKind as K;
 		match err.kind() {
 			K::NotFound => libc::ENOENT,
@@ -157,16 +157,18 @@ fn errno_of(err: &io::Error, text: &[u8]) -> i32 {
 			K::Interrupted => libc::EINTR,
 			K::TooManyLinks => libc::EMLINK,
 			K::OutOfMemory => libc::ENOMEM,
+			K::NotSeekable => libc::ESPIPE,
 			_ if text == b"Input/output error" => libc::EIO,
 			_ if text == b"Too many levels of symbolic links" => libc::ELOOP,
 			_ if text == b"Bad file descriptor" => libc::EBADF,
 			_ => 0,
 		}
 	}
+	// An OS error's own number is no C `errno` here.
 	#[cfg(not(unix))]
 	{
-		let _ = text;
-		0
+		let _ = err;
+		super::builtins::zsh_mod_system::errno_of_text(text)
 	}
 }
 

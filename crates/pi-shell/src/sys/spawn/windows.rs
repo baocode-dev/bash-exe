@@ -34,10 +34,11 @@
 //!   per member, resume = `NtResumeProcess` on exactly those
 //!   ([`crate::sys::job`]).
 //! - **Fds.** No fd beyond the three standard ones is inherited. A `/dev/fd/N`
-//!   the arguments name (a process substitution's) becomes a named pipe
-//!   `\\.\pipe\obash-pump-…` (`\\.\pipe\LOCAL\…` in an `AppContainer`) the
-//!   child opens by path, pumped from or to fd N's engine object
-//!   ([`bridge_fds`]); other extra fds stay with the shell.
+//!   the arguments name (a process substitution's that is no file already, see
+//!   [`crate::host`]) becomes a named pipe `\\.\pipe\obash-pump-…`
+//!   (`\\.\pipe\LOCAL\…` in an `AppContainer`) the child opens by path, pumped
+//!   from or to fd N's engine object ([`bridge_fds`]); other extra fds stay
+//!   with the shell.
 
 use std::{
 	collections::HashMap,
@@ -49,7 +50,7 @@ use std::{
 	ptr,
 	sync::{
 		Arc, LazyLock, Weak,
-		atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 	},
 	task::{Context, Poll},
 	thread,
@@ -60,8 +61,8 @@ use bstr::{BStr, BString, ByteSlice};
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use windows_sys::Win32::{
 	Foundation::{
-		ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-		NTSTATUS, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+		ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, FILETIME, HANDLE, HANDLE_FLAG_INHERIT,
+		INVALID_HANDLE_VALUE, NTSTATUS, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 	},
 	System::{
 		Console::{
@@ -80,19 +81,21 @@ use windows_sys::Win32::{
 		Threading::{
 			CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
 			CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-			GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, OpenProcess,
-			PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-			PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-			PROCESS_SUSPEND_RESUME, QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES,
-			STARTUPINFOEXW, STARTUPINFOW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
-			WaitForMultipleObjects, WaitForSingleObject,
+			GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
+			InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+			PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+			PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, QueryFullProcessImageNameW,
+			ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, SetEvent,
+			TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
 		},
 	},
 };
 
-use super::{Dir, Leftover, Sessions, Shared, child_end};
+use super::{Dir, Leftover, Sessions, Shared, child_end, fd_path_at};
 use crate::{
-	bash::{EnvView, ExitStatus, ExtProc, OsHandle, PgroupSpec, Signal, SpawnSpec, StdioSpec},
+	bash::{
+		CpuTimes, EnvView, ExitStatus, ExtProc, OsHandle, PgroupSpec, Signal, SpawnSpec, StdioSpec,
+	},
 	sys::{
 		cmdline,
 		job::{self, JobOps, JobPause},
@@ -524,10 +527,10 @@ impl Pty {
 /// An open pseudoconsole. Its output goes to `NUL`, so the console host
 /// never blocks on a full pipe and no reader thread is needed.
 struct Console {
-	hpc:   HPCON,
+	hpc:             HPCON,
 	/// The console's input: an ETX here raises `CTRL_C_EVENT` in every
 	/// attached process that does not ignore it.
-	input: io::PipeWriter,
+	input:           io::PipeWriter,
 	/// A Ctrl-C was sent: it may still be on its way to whatever runs next.
 	interrupted:     AtomicBool,
 	/// What ran may have changed the code page ([`changes_code_page`]).
@@ -615,12 +618,7 @@ impl Console {
 			return Err(io::Error::from_raw_os_error(hr));
 		}
 		give_code_page(hpc);
-		Ok(Self {
-			hpc,
-			input,
-			interrupted: AtomicBool::new(false),
-			code_page_stale: false,
-		})
+		Ok(Self { hpc, input, interrupted: AtomicBool::new(false), code_page_stale: false })
 	}
 }
 
@@ -863,12 +861,26 @@ fn msys_argv(path: &BStr, mut argv: Vec<BString>, env: &EnvView) -> Vec<BString>
 	let var = |name: &[u8]| env.get(name).and_then(|value| value.to_str().ok());
 	let exclusions =
 		msys_args::Exclusions::new(var(b"MSYS_NO_PATHCONV"), var(b"MSYS2_ARG_CONV_EXCL"));
+	let program = path.rfind_byteset(b"\\/").map_or(path, |i| &path[i + 1..]);
+	let program = program.to_str().unwrap_or_default();
+	let foreign =
+		msys_args::Foreign::of(program, argv[1..].iter().filter_map(|arg| arg.to_str().ok()));
+	// Git knows `/dev/null`, and names it in its output; the MSYS runtime
+	// has the device itself.
+	let has_null = program.eq_ignore_ascii_case("git.exe") || on_msys_runtime(path);
+	let mut before = String::new();
 	for arg in &mut argv[1..] {
-		let Ok(text) = arg.to_str() else { continue };
-		let converted = msys_args::convert(text, &msys_args::System, &exclusions);
-		if converted != text {
-			*arg = BString::from(converted.into_owned());
+		let Ok(text) = arg.to_str().map(str::to_owned) else {
+			continue;
+		};
+		let kept = foreign.keeps(&before, &text) || (has_null && text.ends_with("/dev/null"));
+		if !kept {
+			let converted = msys_args::convert(&text, &msys_args::System, &exclusions);
+			if converted != text {
+				*arg = BString::from(converted.into_owned());
+			}
 		}
+		before = text;
 	}
 	argv
 }
@@ -881,7 +893,9 @@ fn behind_launcher(git: &str) -> Option<String> {
 	let (dir, name) = path.rsplit_once('/')?;
 	let (root, folder) = dir.rsplit_once('/')?;
 	if !name.eq_ignore_ascii_case("git.exe")
-		|| !["cmd", "bin"].iter().any(|f| folder.eq_ignore_ascii_case(f))
+		|| !["cmd", "bin"]
+			.iter()
+			.any(|f| folder.eq_ignore_ascii_case(f))
 	{
 		return None;
 	}
@@ -889,6 +903,25 @@ fn behind_launcher(git: &str) -> Option<String> {
 		.iter()
 		.map(|system| format!("{root}/{system}/bin/git.exe"))
 		.find(|git| std::path::Path::new(git).is_file())
+}
+
+/// Whether `path` runs on the MSYS2 or Cygwin runtime, which is then beside
+/// it, or is Git's `bin\\bash.exe`, which hands its command line on to one
+/// that does.
+fn on_msys_runtime(path: &BStr) -> bool {
+	let Some(program) = path.to_str().ok().map(std::path::Path::new) else {
+		return false;
+	};
+	let Some(dir) = program.parent() else {
+		return false;
+	};
+	let shell = program
+		.file_stem()
+		.is_some_and(|name| name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("sh"));
+	["msys-2.0.dll", "cygwin1.dll"]
+		.iter()
+		.any(|runtime| dir.join(runtime).is_file())
+		|| (shell && dir.join("../usr/bin/msys-2.0.dll").is_file())
 }
 
 /// Application name and mutable command line (both NUL-terminated).
@@ -899,6 +932,8 @@ fn command(path: &BStr, argv: &[BString]) -> io::Result<(Vec<u16>, Vec<u16>)> {
 		cmdline::command_line(&[path])
 	} else if is_system_find(path) {
 		cmdline::find_command_line(argv)
+	} else if on_msys_runtime(path) {
+		cmdline::msys_command_line(argv)
 	} else {
 		cmdline::command_line(argv)
 	}
@@ -914,6 +949,25 @@ fn command(path: &BStr, argv: &[BString]) -> io::Result<(Vec<u16>, Vec<u16>)> {
 	Ok((app, line))
 }
 
+/// Refuses `argv` for the program at `path` when its command line is longer
+/// than Windows takes, or `cmd.exe` for a batch file: that one would start, and
+/// only then fail.
+pub fn check_length(path: &BStr, argv: &[BString]) -> io::Result<()> {
+	// With the NUL.
+	const MAX_CMDLINE: usize = 32767;
+	const MAX_BATCH: usize = 8192;
+	// Quoting makes a character eight at most.
+	if argv.iter().map(|arg| arg.len() + 3).sum::<usize>() < MAX_BATCH / 10 {
+		return Ok(());
+	}
+	let max = if cmdline::is_batch(path) { MAX_BATCH } else { MAX_CMDLINE };
+	// Any other error is the start's to report.
+	match command(path, argv) {
+		Ok((_, line)) if line.len() > max => Err(io::ErrorKind::ArgumentListTooLong.into()),
+		_ => Ok(()),
+	}
+}
+
 /// Variables a Windows program cannot start without (`SYSTEMROOT`: Node's
 /// and Python's random numbers): added from this process's when the
 /// command's environment has none, as Cygwin does, so `env -i node` runs.
@@ -921,13 +975,49 @@ const FORCED_VARS: [&str; 3] = ["SYSTEMDRIVE", "SYSTEMROOT", "WINDIR"];
 
 /// `PATH` as Windows programs read it: `;` separated, with the entries a
 /// script added the POSIX way (`PATH="$PATH:/c/tools"`) split out and MSYS
-/// drive aliases spelled as drives ([`pi_vfs::path_list`]).
+/// drive aliases spelled as drives ([`pi_vfs::path_list`]). This program's
+/// folder goes before WSL's `bash` ([`before_wsl`]).
 fn windows_path(path: &str) -> String {
-	let entries: Vec<String> = pi_vfs::path_list(path.as_bytes(), true)
+	let mut entries: Vec<String> = pi_vfs::path_list(path.as_bytes(), true)
 		.into_iter()
 		.map(|entry| String::from_utf8_lossy(&pi_vfs::windows_path_entry(entry)).into_owned())
 		.collect();
+	if let Some(own) = &*OWN_FOLDER {
+		before_wsl(&mut entries, own);
+	}
 	entries.join(";")
+}
+
+/// The folder of this program when it is a `bash.exe`: what a child that runs
+/// `bash` (Python's `subprocess`, `npm`, `make`) is to find.
+static OWN_FOLDER: LazyLock<Option<String>> = LazyLock::new(|| {
+	let exe = std::env::current_exe().ok()?;
+	let named_bash = exe.file_name()?.eq_ignore_ascii_case("bash.exe");
+	named_bash.then(|| exe.parent()?.to_str().map(str::to_owned))?
+});
+
+/// Puts `own` before the first of the `PATH` `entries` where Windows keeps
+/// WSL's launcher, also named `bash.exe`: it runs the command in another
+/// system, or fails when none is installed. A `bash` found before that one is
+/// the user's choice and stays first.
+fn before_wsl(entries: &mut Vec<String>, own: &str) {
+	let same = |entry: &str, folder: &str| {
+		let entry = entry.trim_matches('"').replace('/', "\\");
+		entry.trim_end_matches('\\').eq_ignore_ascii_case(folder)
+	};
+	let has_launcher = |entry: &str| {
+		let entry = entry
+			.trim_matches('"')
+			.replace('/', "\\")
+			.to_ascii_lowercase();
+		let entry = entry.trim_end_matches('\\');
+		entry.ends_with(r"\microsoft\windowsapps") || entry.ends_with(r"\windows\system32")
+	};
+	if let Some(at) = entries.iter().position(|entry| has_launcher(entry))
+		&& !entries[..at].iter().any(|entry| same(entry, own))
+	{
+		entries.insert(at, own.to_owned());
+	}
 }
 
 /// `CREATE_UNICODE_ENVIRONMENT` block: `K=V\0…\0`, sorted by name without
@@ -935,6 +1025,10 @@ fn windows_path(path: &str) -> String {
 /// with [`FORCED_VARS`] and `PATH` in its Windows form ([`windows_path`]).
 fn env_block(env: &EnvView) -> io::Result<Vec<u16>> {
 	let mut vars: Vec<(String, String, String)> = Vec::with_capacity(env.len() + FORCED_VARS.len());
+	let excluded = env
+		.get(b"MSYS2_ENV_CONV_EXCL")
+		.and_then(|value| value.to_str().ok());
+	let exclusions = msys_args::Exclusions::new(None, excluded);
 	for (k, v) in env.iter() {
 		let k = k.to_str().map_err(invalid)?;
 		let v = v.to_str().map_err(invalid)?;
@@ -946,7 +1040,8 @@ fn env_block(env: &EnvView) -> io::Result<Vec<u16>> {
 		let v = if upper == "PATH" {
 			windows_path(v)
 		} else {
-			v.to_owned()
+			msys_args::convert_value(k, v, &msys_args::System, &exclusions)
+				.unwrap_or_else(|| v.to_owned())
 		};
 		vars.push((upper, k.to_owned(), v));
 	}
@@ -1132,21 +1227,6 @@ fn bridge_fds(
 	Ok(argv)
 }
 
-/// Where `arg` names `word` (`/dev/fd/N`) whole, not as the start of a
-/// longer number (`/dev/fd/63` for `/dev/fd/6`).
-fn fd_path_at(arg: &[u8], word: &[u8]) -> Option<usize> {
-	let mut from = 0;
-	while let Some(i) = arg[from..].find(word) {
-		let at = from + i;
-		let end = at + word.len();
-		if !arg.get(end).is_some_and(u8::is_ascii_digit) {
-			return Some(at);
-		}
-		from = end;
-	}
-	None
-}
-
 pub(super) fn spawn(shared: &Arc<Shared>, spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
 	if !spec.rlimits.is_empty() {
 		// No per-process resource limits on Windows.
@@ -1170,6 +1250,12 @@ pub(super) fn spawn(shared: &Arc<Shared>, spec: SpawnSpec<'_>) -> io::Result<Box
 	// foreground gets `SIGINT`.
 	let own_group =
 		sigmask_ign.contains(Signal::Int) || matches!(pgroup, PgroupSpec::Job { terminal: None, .. });
+	let program = path
+		.to_str()
+		.ok()
+		.and_then(|path| pi_vfs::posix::without_extension(path.as_ref()));
+	let program = program.as_ref().and_then(|program| program.to_str());
+	let path = program.map_or(path, BStr::new);
 	let mut pumps = Vec::new();
 	let argv = bridge_fds(argv, extra_fds, &mut pumps)?;
 	let argv = msys_argv(path, argv, env);
@@ -1353,6 +1439,41 @@ pub(crate) fn break_console_groups(pgid: u32) -> bool {
 
 /// Wait for the exit; meanwhile fire a due KILL. After the exit, a pending
 /// KILL (TERM or abandon) still sweeps stragglers left in the job.
+/// User and system time of the children whose exit was seen, in 100 ns.
+static CHILD_TIMES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// User and system time `process` has used, in 100 ns.
+fn process_times(process: HANDLE) -> io::Result<[u64; 2]> {
+	let ticks =
+		|time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+	let mut created = FILETIME::default();
+	let mut exited = FILETIME::default();
+	let mut sys = FILETIME::default();
+	let mut user = FILETIME::default();
+	// SAFETY: a process handle and four writable times.
+	let ok = unsafe {
+		GetProcessTimes(process, &raw mut created, &raw mut exited, &raw mut sys, &raw mut user)
+	};
+	if ok == 0 {
+		Err(io::Error::last_os_error())
+	} else {
+		Ok([ticks(user), ticks(sys)])
+	}
+}
+
+/// The CPU times of this process and of the externals that have ended.
+pub(crate) fn cpu_times() -> io::Result<CpuTimes> {
+	// SAFETY: the pseudo handle of this process, always valid.
+	let [user, sys] = process_times(unsafe { GetCurrentProcess() })?;
+	let [child_user, child_sys] = [0, 1].map(|at| CHILD_TIMES[at].load(Ordering::Relaxed));
+	Ok(CpuTimes {
+		user_ns:       user * 100,
+		sys_ns:        sys * 100,
+		child_user_ns: child_user * 100,
+		child_sys_ns:  child_sys * 100,
+	})
+}
+
 fn wait_loop(inner: &Inner, tracker: &Tracker) {
 	let handles = [raw(&inner.process), raw(&inner.wake)];
 	loop {
@@ -1365,6 +1486,11 @@ fn wait_loop(inner: &Inner, tracker: &Tracker) {
 		// SAFETY: two open handles.
 		let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout) };
 		if r == WAIT_OBJECT_0 {
+			if let Ok(times) = process_times(raw(&inner.process)) {
+				for (total, time) in CHILD_TIMES.iter().zip(times) {
+					total.fetch_add(time, Ordering::Relaxed);
+				}
+			}
 			let mut code = 0u32;
 			// SAFETY: an exited process handle; `code` is writable.
 			let ok = unsafe { GetExitCodeProcess(raw(&inner.process), &raw mut code) };
@@ -1374,13 +1500,13 @@ fn wait_loop(inner: &Inner, tracker: &Tracker) {
 				let console = *inner.job.console.lock();
 				job::exit_status(code, inner.job.killed.load(Ordering::Acquire), console)
 			};
-			tracker.exited(status);
-			if let Some(due) = due {
-				thread::sleep(due.saturating_duration_since(Instant::now()));
 			// Before the shell hears of the exit: its next external finds it.
 			if let JobConsole::Private(pty) = &inner.job.con {
 				pty.close_if_idle(&inner.job);
 			}
+			tracker.exited(status);
+			if let Some(due) = due {
+				thread::sleep(due.saturating_duration_since(Instant::now()));
 				if inner.job.active().unwrap_or(0) > 0 {
 					let _ = inner.job.terminate();
 				}
