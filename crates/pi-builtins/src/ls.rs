@@ -28,8 +28,6 @@ use pi_vfs::{BlockingFs, DirEntry, FileId, FileType, Metadata, ReadDir};
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use thiserror::Error;
-#[cfg(unix)]
-use uucore::libc::{S_IXGRP, S_IXOTH, S_IXUSR};
 use uucore::{
 	display::Quotable, parser::shortcut_value_parser::ShortcutValueParser, version_cmp::version_cmp,
 };
@@ -2613,8 +2611,6 @@ mod display {
 //! Output formatting for the `ls` builtin.
 
 use core::ops::RangeInclusive;
-#[cfg(unix)]
-use std::fmt::Display;
 /// Show the directory name in the case where several arguments are given to ls
 use std::{
 	borrow::Cow,

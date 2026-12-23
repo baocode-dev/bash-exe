@@ -141,22 +141,6 @@ impl File for PipeReader {
 		buf: &mut [u8],
 		delim: Option<u8>,
 	) -> Poll<io::Result<usize>> {
-		let end = delim.and_then(|delim| {
-			let s = self.0.lock();
-			let (front, back) = s.buf.as_slices();
-			// No further than `buf` reaches: a long line costs no rescans.
-			let front = &front[..front.len().min(buf.len())];
-			let back = &back[..back.len().min(buf.len() - front.len())];
-			front
-				.find_byte(delim)
-				.or_else(|| back.find_byte(delim).map(|at| front.len() + at))
-				.map(|at| at + 1)
-		});
-		let take = end.unwrap_or(buf.len());
-		self.poll_read(cx, &mut buf[..take])
-	}
-
-	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 		let mut s = self.0.lock();
 		if s.buf.is_empty() {
 			if s.writers == 0 {
@@ -168,14 +152,27 @@ impl File for PipeReader {
 			s.wait(cx.waker());
 			return Poll::Pending;
 		}
-		let n = buf.len().min(s.buf.len());
 		let (front, back) = s.buf.as_slices();
+		let limit = delim.map_or(buf.len(), |delim| {
+			// No further than `buf` reaches: a long line costs no rescans.
+			let front = &front[..front.len().min(buf.len())];
+			let back = &back[..back.len().min(buf.len() - front.len())];
+			front
+				.find_byte(delim)
+				.or_else(|| back.find_byte(delim).map(|at| front.len() + at))
+				.map_or(buf.len(), |at| at + 1)
+		});
+		let n = limit.min(s.buf.len());
 		let split = n.min(front.len());
 		buf[..split].copy_from_slice(&front[..split]);
 		buf[split..n].copy_from_slice(&back[..n - split]);
 		s.buf.drain(..n);
 		s.wake_all();
 		Poll::Ready(Ok(n))
+	}
+
+	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.poll_read_until(cx, buf, None)
 	}
 
 	fn poll_write(&mut self, _cx: &mut Context<'_>, _buf: &[u8]) -> Poll<io::Result<usize>> {
@@ -635,5 +632,17 @@ mod tests {
 		let _ = b.poll_read(&mut cx(), &mut buf);
 		assert_eq!(&buf, b"ll");
 		assert_eq!(a.seek(SeekFrom::Current(-1)).unwrap(), 3);
+	}
+
+	#[test]
+	fn pipe_read_until_stops_at_delim() {
+		let (mut r, mut w) = pipe();
+		assert!(matches!(w.poll_write(&mut cx(), b"one\ntwo\n"), Poll::Ready(Ok(8))));
+		let mut buf = [0; 16];
+		assert!(matches!(r.poll_read_until(&mut cx(), &mut buf, Some(b'\n')), Poll::Ready(Ok(4))));
+		assert_eq!(&buf[..4], b"one\n");
+		assert!(matches!(r.poll_read_until(&mut cx(), &mut buf, Some(b'\n')), Poll::Ready(Ok(4))));
+		assert_eq!(&buf[..4], b"two\n");
+		assert!(r.poll_read_until(&mut cx(), &mut buf, Some(b'\n')).is_pending());
 	}
 }

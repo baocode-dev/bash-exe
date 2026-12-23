@@ -33,6 +33,7 @@ use pi_shell::{
 
 /// Windows' process heap takes a third of the time of a shell loop or of a
 /// text tool's lines: small blocks, most freed at once.
+#[cfg(windows)]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

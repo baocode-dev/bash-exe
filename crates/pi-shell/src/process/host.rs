@@ -10,8 +10,6 @@ use std::{
 
 use bstr::{BStr, BString, ByteSlice};
 
-#[cfg(unix)]
-use crate::bash::CpuTimes;
 use crate::{
 	bash::{
 		ControlHandle, CpuTimes, Deadline, Event, ExitStatus, ExtProc, File, Fs, IntrinsicId,

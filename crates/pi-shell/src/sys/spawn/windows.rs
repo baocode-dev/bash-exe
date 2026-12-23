@@ -597,11 +597,14 @@ impl Console {
 	const SIZE: COORD = COORD { X: 120, Y: 30 };
 
 	fn new() -> io::Result<Self> {
-		if SPARES.lock().on
-			&& let Ok(dir) = system_dir()
-		{
-			use std::os::windows::ffi::OsStringExt as _;
-			let _ = std::env::set_current_dir(std::ffi::OsString::from_wide(&dir));
+		if SPARES.lock().on {
+			static LEFT_CWD: std::sync::Once = std::sync::Once::new();
+			LEFT_CWD.call_once(|| {
+				if let Ok(dir) = system_dir() {
+					use std::os::windows::ffi::OsStringExt as _;
+					let _ = std::env::set_current_dir(std::ffi::OsString::from_wide(&dir));
+				}
+			});
 		}
 		let (reader, input) = io::pipe()?;
 		let sink = fs::File::options().write(true).open("NUL")?;
@@ -885,26 +888,6 @@ fn msys_argv(path: &BStr, mut argv: Vec<BString>, env: &EnvView) -> Vec<BString>
 	argv
 }
 
-/// The git that `git`, a Git for Windows launcher (`cmd\git.exe`,
-/// `bin\git.exe`), starts: the launcher only sets variables git itself sets
-/// when they are missing, and costs a process on every call.
-fn behind_launcher(git: &str) -> Option<String> {
-	let path = git.replace('\\', "/");
-	let (dir, name) = path.rsplit_once('/')?;
-	let (root, folder) = dir.rsplit_once('/')?;
-	if !name.eq_ignore_ascii_case("git.exe")
-		|| !["cmd", "bin"]
-			.iter()
-			.any(|f| folder.eq_ignore_ascii_case(f))
-	{
-		return None;
-	}
-	["mingw64", "ucrt64", "clangarm64"]
-		.iter()
-		.map(|system| format!("{root}/{system}/bin/git.exe"))
-		.find(|git| std::path::Path::new(git).is_file())
-}
-
 /// Whether `path` runs on the MSYS2 or Cygwin runtime, which is then beside
 /// it, or is Git's `bin\\bash.exe`, which hands its command line on to one
 /// that does.
@@ -941,8 +924,6 @@ fn command(path: &BStr, argv: &[BString]) -> io::Result<(Vec<u16>, Vec<u16>)> {
 	line.push(0);
 	let app = if cmdline::is_batch(path) {
 		system_cmd()?
-	} else if let Some(git) = path.to_str().ok().and_then(behind_launcher) {
-		wide(git.as_str().into())?
 	} else {
 		wide(path)?
 	};

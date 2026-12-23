@@ -825,7 +825,6 @@ const fn custom_flags(flags: OpenFlags) -> libc::c_int {
 #[cfg(unix)]
 mod fifo {
 	use std::{
-		borrow::Cow,
 		fs::{self, OpenOptions},
 		io,
 		os::unix::fs::{FileTypeExt, OpenOptionsExt},
@@ -871,7 +870,7 @@ mod fifo {
 			return None;
 		}
 		let host = host_path(path).ok()?;
-		if !fs::metadata(host).ok()?.file_type().is_fifo() {
+		if !fs::metadata(&host).ok()?.file_type().is_fifo() {
 			return None;
 		}
 		let slot = Arc::new(Mutex::new(Slot::default()));
