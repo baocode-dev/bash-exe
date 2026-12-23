@@ -107,6 +107,9 @@ fn query_path_name(
 	}
 }
 
+/// What two spellings of one `PATH` directory share, by their text alone:
+/// resolving each entry on disk took a quarter of the shell's start, and an
+/// alias this misses (a junction, an 8.3 name) only stays listed twice.
 fn normalize_path(path: &Path) -> String {
 	let path_str = path.to_string_lossy();
 	let trimmed = path_str.trim();
@@ -115,17 +118,9 @@ fn normalize_path(path: &Path) -> String {
 		return String::new();
 	}
 
-	let path = Path::new(unquoted);
-	if let Ok(canonical) = path.canonicalize() {
-		return canonical.to_string_lossy().into_owned();
-	}
-
-	let mut normalized = PathBuf::new();
-	for component in path.components() {
-		normalized.push(component.as_os_str());
-	}
-
-	normalized.to_string_lossy().into_owned()
+	// Components drop a trailing or doubled separator and read `/` as `\`.
+	let normalized: PathBuf = Path::new(unquoted).components().collect();
+	normalized.to_string_lossy().to_lowercase()
 }
 
 struct GitDiscovery {

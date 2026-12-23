@@ -18,6 +18,7 @@ workspace = true
 
 [dependencies]
 bstr.workspace = true
+mimalloc = { version = "0.1.52", default-features = false }
 pi-shell.workspace = true
 tokio.workspace = true
 

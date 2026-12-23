@@ -6289,6 +6289,9 @@ fn exec(
 /// a minute to sort.
 struct SortCancelled;
 
+/// Lines from which a sort is worth starting worker threads of its own for.
+const PARALLEL_LINES: usize = 20_000;
+
 /// Sorts one chunk's lines. Returns `false`, leaving them in no particular
 /// order, if the command was cancelled meanwhile.
 fn sort_by<'a>(unsorted: &mut Vec<Line<'a>>, settings: &GlobalSettings, line_data: &LineData<'a>) -> bool {
@@ -6303,8 +6306,9 @@ fn sort_by<'a>(unsorted: &mut Vec<Line<'a>>, settings: &GlobalSettings, line_dat
 	};
 	let stable = settings.stable || settings.unique;
 	// WASI has no threads (rayon's pool hits an unreachable trap there), and
-	// Windows leaves the global pool unavailable when pi-natives could not
-	// safely configure it under commit pressure; both sort sequentially.
+	// Windows leaves the global pool unavailable unless its host configured
+	// it: starting it under commit pressure can fail, and that is a panic. A
+	// large sort gets a pool of its own there, whose failure is not.
 	#[cfg(not(target_os = "wasi"))]
 	let sort_parallel = |unsorted: &mut Vec<Line<'a>>| {
 		if stable {
@@ -6318,6 +6322,13 @@ fn sort_by<'a>(unsorted: &mut Vec<Line<'a>>, settings: &GlobalSettings, line_dat
 		Parallelism::Pool(pool) => pool.install(|| sort_parallel(unsorted)),
 		#[cfg(not(target_os = "wasi"))]
 		Parallelism::Global if rayon_global_pool_available() => sort_parallel(unsorted),
+		#[cfg(not(target_os = "wasi"))]
+		Parallelism::Global
+			if unsorted.len() >= PARALLEL_LINES
+				&& let Parallelism::Pool(pool) = invocation_parallelism(usize::MAX) =>
+		{
+			pool.install(|| sort_parallel(unsorted));
+		},
 		_ if stable => unsorted.sort_by(cmp),
 		_ => unsorted.sort_unstable_by(cmp),
 	};

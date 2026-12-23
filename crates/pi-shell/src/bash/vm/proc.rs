@@ -1413,6 +1413,8 @@ pub enum Probe {
 	/// builtin) once per path; a hit never waits on the directories after
 	/// it.
 	StatAll { paths: Vec<BString>, ends: Vec<u32> },
+	/// [`Fs::stat_plain`](crate::bash::Fs::stat_plain): a file test's.
+	StatPlain { path: BString },
 	/// Whether a zsh word code digest holds a loadable function
 	/// ([`DumpQuery`]): [`ProbeResult::Ok`]. Read once per digest and
 	/// remembered by the shell ([`super::Kernel::dump_funcs`]): an `$fpath`

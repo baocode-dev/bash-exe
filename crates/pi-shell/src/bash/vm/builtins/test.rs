@@ -100,6 +100,17 @@ fn stat(ctx: &Ctx<'_, '_>, arg: &[u8], follow: bool) -> T<Option<Stat>> {
 	}
 }
 
+/// [`stat`] following symlinks, without the file's identity.
+fn stat_plain(ctx: &Ctx<'_, '_>, arg: &[u8]) -> T<Option<Stat>> {
+	if arg.is_empty() {
+		return Ok(None);
+	}
+	match ctx.probe(Probe::StatPlain { path: absolute(&ctx.vp.cwd, arg) })? {
+		ProbeResult::Stat(s) => Ok(s),
+		_ => Ok(None),
+	}
+}
+
 /// A unary primary (bash's `unary_test`).
 fn unary(ctx: &mut Ctx<'_, '_>, op: u8, arg: &[u8], cond: bool) -> T<bool> {
 	Ok(match op {
@@ -190,7 +201,7 @@ fn unary(ctx: &mut Ctx<'_, '_>, op: u8, arg: &[u8], cond: bool) -> T<bool> {
 		},
 		b'h' | b'L' => stat(ctx, arg, false)?.is_some_and(|s| s.kind == StatKind::Symlink),
 		_ => {
-			let Some(s) = stat(ctx, arg, true)? else {
+			let Some(s) = stat_plain(ctx, arg)? else {
 				return Ok(false);
 			};
 			let user = ctx.cx.host.user();
@@ -261,7 +272,7 @@ fn binary(ctx: &mut Ctx<'_, '_>, op: &[u8], l: &[u8], r: &[u8], cond: bool) -> T
 			}
 		},
 		b"-nt" | b"-ot" => {
-			let (a, b) = (stat(ctx, l, true)?, stat(ctx, r, true)?);
+			let (a, b) = (stat_plain(ctx, l)?, stat_plain(ctx, r)?);
 			let (a, b) = if op == b"-nt" { (a, b) } else { (b, a) };
 			match (a, b) {
 				(Some(a), Some(b)) => a.mtime_ns > b.mtime_ns,

@@ -5192,15 +5192,14 @@ pub(crate) fn encode_raw(text: &str) -> std::borrow::Cow<'_, [u8]> {
 
 /// Buffered line reader from any BufRead input.
 pub struct ReadLineCursor {
-	reader: Box<dyn BufRead>,
+	reader: BufReader<Box<dyn Read>>,
 	buffer: Vec<u8>,
 }
 
 impl ReadLineCursor {
 	/// Construct from anything that implements `Read`.
 	fn new<R: Read + 'static>(r: R) -> Self {
-		let buf = BufReader::new(r);
-		Self { reader: Box::new(buf), buffer: Vec::new() }
+		Self { reader: BufReader::new(Box::new(r)), buffer: Vec::new() }
 	}
 
 
@@ -5221,6 +5220,13 @@ impl ReadLineCursor {
 			Err(err) => decode_raw(err.as_bytes()),
 		};
 		Ok(Some((line, has_newline)))
+	}
+
+	/// Whether the next line, and what tells that it is not the last, are
+	/// here already: neither waits for input.
+	fn next_is_here(&self) -> bool {
+		let ahead = self.reader.buffer();
+		memchr::memchr(b'\n', ahead).is_some_and(|end| end + 1 < ahead.len())
 	}
 
 	/// Return true if the previously returned line was the last one.
@@ -5435,9 +5441,7 @@ pub enum LineReader<'a> {
 
 /// Return a LineReader that uses the ReadInput method fot the specified file.
 fn line_reader_read_input(file: impl Read + 'static) -> io::Result<LineReader<'static>> {
-	let boxed: Box<dyn Read> = Box::new(file);
-	let reader = BufReader::new(boxed);
-	Ok(LineReader::ReadInput(ReadLineCursor::new(reader)))
+	Ok(LineReader::ReadInput(ReadLineCursor::new(file)))
 }
 
 /// Return a LineReader that serves all of `file`, read into memory up front.
@@ -5457,9 +5461,8 @@ impl<'a> LineReader<'a> {
 	pub fn open_with_host(path: &PathBuf, host: &mut Host) -> io::Result<Self> {
 		if path.as_os_str() == "-" {
 			// read the context stdin.
-			let boxed: Box<dyn Read> = Box::new(host.stdin.file().clone());
-			let reader = BufReader::new(boxed);
-			return Ok(LineReader::ReadInput(ReadLineCursor::new(reader)));
+			let stdin = host.stdin.file().clone();
+			return Ok(LineReader::ReadInput(ReadLineCursor::new(stdin)));
 		}
 
 		// input file operands resolve
@@ -5526,6 +5529,19 @@ impl<'a> LineReader<'a> {
 		}
 	}
 
+	/// Whether reading the next line cannot wait for input.
+	pub fn next_is_here(&self) -> bool {
+		match self {
+			#[cfg(unix)]
+			LineReader::SliceInput { .. } => true,
+
+			LineReader::ReadInput(cursor) => cursor.next_is_here(),
+
+			#[cfg(not(unix))]
+			LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
+		}
+	}
+
 	/// Return true if the previously returned line was the last one.
 	pub fn last_line(&mut self) -> io::Result<bool> {
 		match self {
@@ -5561,6 +5577,7 @@ struct SliceOutput {
 pub struct OutputBuffer {
 	out:               BufWriter<Box<dyn OutputWrite + 'static>>, // Where to write
 	line_buffered:     bool, // Flush completed lines for non-file stdout
+	held:              bool, // Completed lines wait for the next flush
 	#[cfg(unix)]
 	max_pending_write: usize,                        /* Max bytes to keep before
 	                                                               * flushing */
@@ -5585,12 +5602,25 @@ const MIN_DIRECT_WRITE: usize = 4 * 1024;
 #[cfg(unix)]
 const MAX_PENDING_WRITE_NON_FILE: usize = 64 * 1024;
 
+/// Bytes of output gathered before they are written.
+const OUTPUT_CAPACITY: usize = 32 * 1024;
+
 impl OutputBuffer {
+	/// While `held`, completed lines of a line-buffered output gather: for as
+	/// long as sed has input at hand to go on with. Whoever reads the output
+	/// sees it as soon as sed has to wait, without a write per line.
+	pub fn hold(&mut self, held: bool) -> io::Result<()> {
+		let release = self.held && !held;
+		self.held = held;
+		if release { self.flush() } else { Ok(()) }
+	}
+
 	#[cfg(not(unix))]
 	pub fn new(w: Box<dyn OutputWrite + 'static>, line_buffered: bool) -> Self {
 		Self {
-			out: BufWriter::new(w),
+			out: BufWriter::with_capacity(OUTPUT_CAPACITY, w),
 			line_buffered,
+			held: false,
 			pending_newline: false,
 			#[cfg(test)]
 			low_level_flushes: 0,
@@ -5600,8 +5630,9 @@ impl OutputBuffer {
 	#[cfg(unix)]
 	pub fn new(w: Box<dyn OutputWrite + 'static>, line_buffered: bool) -> Self {
 		Self {
-			out: BufWriter::new(w),
+			out: BufWriter::with_capacity(OUTPUT_CAPACITY, w),
 			line_buffered,
+			held: false,
 			max_pending_write: if line_buffered {
 				MAX_PENDING_WRITE_NON_FILE
 			} else {
@@ -5658,7 +5689,7 @@ impl OutputBuffer {
 
 	/// Flush output through a completed line when writing to a non-file stdout.
 	fn flush_completed_line(&mut self) -> io::Result<()> {
-		if self.line_buffered {
+		if self.line_buffered && !self.held {
 			#[cfg(test)]
 			{
 				self.low_level_flushes += 1;
@@ -6442,6 +6473,7 @@ mod tests {
 		let buf = OutputBuffer {
 			out: BufWriter::new(Box::new(file.try_clone().unwrap())),
 			line_buffered: false,
+			held: false,
 			#[cfg(unix)]
 			max_pending_write: 8,
 			#[cfg(unix)]
@@ -8349,7 +8381,11 @@ fn process_file(
 	process_address_0(commands.clone(), output, context.paths.fs())?;
 
 	// Loop over the input lines as pattern space.
-	'lines: while let Some(mut pattern) = reader.get_line()? {
+	'lines: loop {
+		output.hold(reader.next_is_here())?;
+		let Some(mut pattern) = reader.get_line()? else {
+			break;
+		};
 		// snapshot-backed input never
 		// touches the (cancel-aware) stdin reader, so poll the host cancel
 		// flag here to keep long file runs abortable.

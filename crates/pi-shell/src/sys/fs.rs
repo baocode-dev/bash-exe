@@ -490,6 +490,9 @@ impl File for StdFile {
 	}
 
 	fn stat(&self) -> io::Result<Stat> {
+		#[cfg(windows)]
+		return pi_vfs::Metadata::from_file(&self.file).and_then(|meta| stat_with_id(&meta, None));
+		#[cfg(not(windows))]
 		self.file.metadata().map(|m| stat_of(&m))
 	}
 
@@ -592,6 +595,7 @@ fn stat_of(meta: &fs::Metadata) -> Stat {
 			size: meta.len(),
 			uid,
 			gid,
+			// std has neither: `stat_with_id` fills them in.
 			dev: 0,
 			ino: 0,
 			nlink: 1,
@@ -604,6 +608,26 @@ fn stat_of(meta: &fs::Metadata) -> Stat {
 			blksize: 4096,
 		}
 	}
+}
+
+/// [`stat_of`], with the volume and file index that tell files apart (`-ef`),
+/// which `meta` was read with in one open. An object that has none, or could
+/// not be opened to ask, is told apart by its `path`, as provider files are
+/// (`crate::vfs`).
+#[cfg(windows)]
+fn stat_with_id(meta: &pi_vfs::Metadata, path: Option<&Path>) -> io::Result<Stat> {
+	use std::hash::{DefaultHasher, Hash, Hasher};
+	let native = meta.native().ok_or(io::ErrorKind::Unsupported)?;
+	let (dev, ino) = match (meta.file_id(), path) {
+		(Some(id), _) => (id.dev(), id.ino()),
+		(None, Some(path)) => {
+			let mut hasher = DefaultHasher::new();
+			path.hash(&mut hasher);
+			(u64::MAX, hasher.finish())
+		},
+		(None, None) => (0, 0),
+	};
+	Ok(Stat { dev, ino, ..stat_of(native) })
 }
 
 fn open(path: &BStr, flags: OpenFlags, mode: u32, umask: Option<u32>) -> io::Result<Box<dyn File>> {
@@ -1186,7 +1210,91 @@ mod pipe {
 	}
 }
 
+/// [`stat_of`] by one query of `path`'s attributes, without opening the
+/// file. None where that is not enough: a link to follow, a long path, or an
+/// error other than there being no such file.
+#[cfg(windows)]
+fn stat_entry(path: &Path) -> Option<io::Result<Stat>> {
+	use std::os::windows::ffi::OsStrExt as _;
+
+	use windows_sys::Win32::{
+		Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FILETIME},
+		Storage::FileSystem::{
+			FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+			GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+		},
+	};
+	/// The longest path Windows takes, for a directory, without the
+	/// `\\?\` prefix std adds.
+	const MAX_PLAIN: usize = 247;
+
+	/// Nanoseconds since the Unix epoch (`FILETIME` counts 100 ns from 1601).
+	fn nanos(time: FILETIME) -> i64 {
+		let ticks = (i64::from(time.dwHighDateTime) << 32) | i64::from(time.dwLowDateTime);
+		(ticks - 116_444_736_000_000_000).saturating_mul(100)
+	}
+
+	let mut wide = [0_u16; MAX_PLAIN + 1];
+	for (at, unit) in path.as_os_str().encode_wide().enumerate() {
+		if at == MAX_PLAIN || unit == 0 {
+			return None;
+		}
+		wide[at] = unit;
+	}
+	let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+	// SAFETY: `wide` ends in a NUL it was filled with; `data` is what this
+	// information level writes.
+	let ok = unsafe {
+		GetFileAttributesExW(wide.as_ptr(), GetFileExInfoStandard, (&raw mut data).cast())
+	};
+	if ok == 0 {
+		let err = io::Error::last_os_error();
+		let missing = err.raw_os_error().is_some_and(|code| {
+			[ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].contains(&code.cast_unsigned())
+		});
+		return missing.then_some(Err(err));
+	}
+	let has = |attribute| data.dwFileAttributes & attribute != 0;
+	if has(FILE_ATTRIBUTE_REPARSE_POINT) {
+		return None;
+	}
+	let (kind, mode) = match (has(FILE_ATTRIBUTE_DIRECTORY), has(FILE_ATTRIBUTE_READONLY)) {
+		(true, _) => (StatKind::Dir, 0o755),
+		(false, true) => (StatKind::File, 0o444),
+		(false, false) => (StatKind::File, 0o644),
+	};
+	let size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+	let (uid, gid) = crate::sys::user::owner();
+	Some(Ok(Stat {
+		kind,
+		mode,
+		size,
+		uid,
+		gid,
+		dev: 0,
+		ino: 0,
+		nlink: 1,
+		mtime_ns: nanos(data.ftLastWriteTime),
+		atime_ns: nanos(data.ftLastAccessTime),
+		ctime_ns: nanos(data.ftCreationTime),
+		blocks: size.div_ceil(512),
+		rdev: 0,
+		blksize: 4096,
+	}))
+}
+
 impl Fs for StdFs {
+	#[cfg(windows)]
+	fn stat_plain(&mut self, path: &BStr) -> FsPoll<Stat> {
+		if path.as_bytes() != b"/dev/null"
+			&& let Ok(host) = host_path(path)
+			&& let Some(stat) = stat_entry(host)
+		{
+			return FsPoll::Ready(stat);
+		}
+		self.stat(path, true)
+	}
+
 	fn open(&mut self, path: &BStr, flags: OpenFlags, mode: u32) -> FsPoll<Box<dyn File>> {
 		// The console, as `/dev/tty` is the controlling terminal on Unix.
 		#[cfg(windows)]
@@ -1235,17 +1343,25 @@ impl Fs for StdFs {
 				blksize:  4096,
 			}));
 		}
-		FsPoll::Ready(
-			host_path(path)
-				.and_then(|p| {
-					if follow {
-						fs::metadata(p)
-					} else {
-						fs::symlink_metadata(p)
-					}
-				})
-				.map(|m| stat_of(&m)),
-		)
+		FsPoll::Ready(host_path(path).and_then(|p| {
+			#[cfg(windows)]
+			{
+				let host = pi_vfs::BlockingFs::native();
+				let meta = if follow {
+					host.metadata(p)
+				} else {
+					host.symlink_metadata(p)
+				};
+				stat_with_id(&meta?, Some(p))
+			}
+			#[cfg(not(windows))]
+			if follow {
+				fs::metadata(p)
+			} else {
+				fs::symlink_metadata(p)
+			}
+			.map(|m| stat_of(&m))
+		}))
 	}
 
 	fn access(&mut self, path: &BStr, mode: Access) -> FsPoll<()> {
@@ -1452,6 +1568,31 @@ mod tests {
 		let missing = ready(fs.stat(b"/definitely/not/here".as_bstr(), true)).unwrap_err();
 		assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 		assert!(ready(fs.chdir_check(dir_bytes.as_bstr())).is_ok());
+	}
+
+	/// `-ef` compares these: Windows once had 0 for both, of every file.
+	#[test]
+	fn stat_tells_files_apart_and_knows_a_hard_link() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = |name: &str| engine_path(&dir.path().join(name));
+		fs::create_dir(dir.path().join("a")).unwrap();
+		fs::create_dir(dir.path().join("b")).unwrap();
+		fs::write(dir.path().join("f"), "").unwrap();
+		fs::write(dir.path().join("g"), "").unwrap();
+		fs::hard_link(dir.path().join("f"), dir.path().join("link")).unwrap();
+		let mut std_fs = StdFs::default();
+		let mut id = |name: &str| {
+			let stat = ready(std_fs.stat(path(name).as_bstr(), true)).unwrap();
+			(stat.dev, stat.ino)
+		};
+		assert_ne!(id("a"), id("b"));
+		assert_ne!(id("f"), id("g"));
+		assert_ne!(id("a"), id("f"));
+		assert_eq!(id("a"), id("a/../a"));
+		assert_eq!(id("f"), id("link"));
+		let open = ready(StdFs::default().open(path("f").as_bstr(), OpenFlags::READ, 0)).unwrap();
+		let open = open.stat().unwrap();
+		assert_eq!((open.dev, open.ino), id("link"));
 	}
 
 	#[cfg(unix)]

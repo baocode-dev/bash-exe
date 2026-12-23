@@ -200,6 +200,14 @@ impl Fs for VfsFs {
 		)
 	}
 
+	fn stat_plain(&mut self, path: &BStr) -> FsPoll<Stat> {
+		self.route(
+			path,
+			|| StdFs::default().stat_plain(path),
+			move |fs, path| async move { Ok(stat_of(&fs.metadata(&path).await?, &path)) },
+		)
+	}
+
 	fn access(&mut self, path: &BStr, mode: Access) -> FsPoll<()> {
 		self.route(
 			path,

@@ -84,12 +84,24 @@ fn poll_stat(
 	path: &[u8],
 	follow: bool,
 ) -> Poll<Option<Stat>> {
+	poll_stat_by(cx, vp, sc, tcx, path, |fs| fs.stat(BStr::new(path), follow))
+}
+
+/// [`poll_stat`], asked of the filesystem by `ask`.
+fn poll_stat_by(
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	sc: &mut Scratch,
+	tcx: &mut Context<'_>,
+	path: &[u8],
+	ask: impl FnOnce(&mut dyn crate::bash::Fs) -> FsPoll<Stat>,
+) -> Poll<Option<Stat>> {
 	if let Some(fd) = dev_fd(path) {
 		return Poll::Ready(fd_stat(vp, fd));
 	}
 	let polled = match &mut sc.live {
 		Live::Stat(fut) => fut.poll(tcx),
-		_ => match cx.host.fs().stat(BStr::new(path), follow) {
+		_ => match ask(cx.host.fs()) {
 			FsPoll::Ready(polled) => Poll::Ready(polled),
 			FsPoll::Pending(mut fut) => {
 				let polled = fut.poll(tcx);
@@ -120,6 +132,13 @@ pub fn perform(
 		Probe::Stat { path, follow } => match poll_stat(cx, vp, sc, &mut tcx, path, *follow) {
 			Poll::Ready(st) => ProbeResult::Stat(st),
 			Poll::Pending => return Err(WaitKey::Fs { op: FsOp::Stat, path: path.clone() }),
+		},
+		Probe::StatPlain { path } => {
+			let ask = |fs: &mut dyn crate::bash::Fs| fs.stat_plain(BStr::new(path));
+			match poll_stat_by(cx, vp, sc, &mut tcx, path, ask) {
+				Poll::Ready(st) => ProbeResult::Stat(st),
+				Poll::Pending => return Err(WaitKey::Fs { op: FsOp::Stat, path: path.clone() }),
+			}
 		},
 		Probe::StatAll { paths, ends } => loop {
 			let done = sc.io().zsh().stats.len();
@@ -356,6 +375,8 @@ pub fn perform(
 			// Delimiters read so far.
 			#[expect(clippy::naive_bytecount, reason = "bytecount is not a pi-shell dependency")]
 			let mut seen = delim.map_or(0, |d| input.iter().filter(|&&c| c == d).count());
+			// Bytes read in this turn.
+			let mut fed = 0;
 			loop {
 				let done_len = nchars.is_some_and(|n| input.len() >= n);
 				let done_delim = delim.is_some() && seen >= lines;
@@ -369,15 +390,16 @@ pub fn perform(
 				// On seekable fds read ahead, then give back what follows
 				// the last delimiter wanted. A line mostly fits the first,
 				// short read: what is read past it is only given back.
-				let want = match (seekable, input.is_empty()) {
-					(false, _) => 1,
-					(true, true) => 256,
-					(true, false) => 4096,
-				};
+				// Elsewhere the object itself stops at the delimiter.
+				let want = if input.is_empty() { 256 } else { 4096 };
 				let want = nchars.map_or(want, |n| want.min(n - input.len()));
 				let start = input.len();
 				input.resize(start + want, 0);
-				let polled = handle.poll_read(&mut tcx, &mut input[start..]);
+				let polled = if seekable {
+					handle.poll_read(&mut tcx, &mut input[start..])
+				} else {
+					handle.poll_read_until(&mut tcx, &mut input[start..], *delim)
+				};
 				let got = match &polled {
 					Poll::Ready(Ok(n)) => *n,
 					_ => 0,
@@ -408,32 +430,41 @@ pub fn perform(
 							input.truncate(start + c);
 							let _ = handle.seek(crate::bash::fs::SeekFrom::Current(c as i64 - n as i64));
 						}
-					},
-					Poll::Pending => {
-						if let Some(t) = timeout_ns {
-							if !matches!(sc.live, Live::Timer(_)) {
-								let at = Deadline(cx.host.now_ns().saturating_add(*t));
-								sc.live = Live::Timer(cx.host.timer(at));
-							}
-							if let Live::Timer(timer) = &mut sc.live
-								&& timer.poll(&mut tcx).is_ready()
-							{
-								// Partial input is kept, as bash's `read -t` does.
-								break ProbeResult::Input {
-									data:      BString::from(std::mem::take(input)),
-									eof:       false,
-									timed_out: true,
-								};
-							}
+						fed += n;
+						if fed < INPUT_TURN {
+							continue;
 						}
-						return Err(WaitKey::Read { fd: *fd });
+						// Input that never runs dry (`/dev/zero`): the timeout,
+						// a signal and the other processes get their turn.
+						tcx.waker().wake_by_ref();
 					},
+					Poll::Pending => {},
 				}
+				if let Some(t) = timeout_ns {
+					if !matches!(sc.live, Live::Timer(_)) {
+						let at = Deadline(cx.host.now_ns().saturating_add(*t));
+						sc.live = Live::Timer(cx.host.timer(at));
+					}
+					if let Live::Timer(timer) = &mut sc.live
+						&& timer.poll(&mut tcx).is_ready()
+					{
+						// Partial input is kept, as bash's `read -t` does.
+						break ProbeResult::Input {
+							data:      BString::from(std::mem::take(input)),
+							eof:       false,
+							timed_out: true,
+						};
+					}
+				}
+				return Err(WaitKey::Read { fd: *fd });
 			}
 		},
 	};
 	Ok(finish(sc, res))
 }
+
+/// Bytes [`Probe::Input`] reads before it lets the scheduler run.
+const INPUT_TURN: usize = 1 << 20;
 
 /// The fd an input probe reads: `fd` of the table, or the shell's
 /// terminal for [`Probe::TERMINAL_FD`] (a closed fd when there is none).
@@ -575,6 +606,34 @@ pub const fn path_separator(platform: Platform) -> u8 {
 /// `dir/name` for every `$PATH` entry; on Windows each is followed by the
 /// `extensions` (`PATHEXT`) spellings unless `name` already ends in one.
 pub fn candidates(
+	path: &[u8],
+	name: &[u8],
+	cwd: &[u8],
+	platform: Platform,
+	extensions: &[String],
+) -> Vec<BString> {
+	let out = named(path, name, cwd, platform, extensions);
+	#[cfg(windows)]
+	if platform == Platform::Windows && !extensions.is_empty() {
+		let others = crate::sys::python::stand_ins(name);
+		if !others.is_empty() {
+			// A real one anywhere on `PATH` before an alias.
+			let others = others
+				.iter()
+				.flat_map(|other| named(path, other.as_bytes(), cwd, platform, extensions));
+			let (aliases, mut found): (Vec<_>, Vec<_>) = out
+				.into_iter()
+				.chain(others)
+				.partition(|path| crate::sys::python::is_alias(path));
+			found.extend(aliases);
+			return found;
+		}
+	}
+	out
+}
+
+/// [`candidates`] for `name` alone.
+fn named(
 	path: &[u8],
 	name: &[u8],
 	cwd: &[u8],
@@ -743,7 +802,7 @@ pub fn path_search(tcx: &mut Context<'_>, cx: &mut Cx<'_>, sc: &mut Scratch) -> 
 		} else {
 			let res = match &mut sc.live {
 				Live::Stat(p) => p.poll(tcx),
-				_ => match cx.host.fs().stat(BStr::new(path), true) {
+				_ => match cx.host.fs().stat_plain(BStr::new(path)) {
 					FsPoll::Ready(r) => Poll::Ready(r),
 					FsPoll::Pending(mut p) => {
 						let r = p.poll(tcx);

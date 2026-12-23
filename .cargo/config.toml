@@ -1,0 +1,4 @@
+# bash.exe carries the C runtime: a Windows without the Visual C++
+# Redistributable has no VCRUNTIME140.dll, and it starts faster.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

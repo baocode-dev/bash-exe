@@ -378,6 +378,11 @@ impl Job {
 	}
 
 	fn active(&self) -> io::Result<u32> {
+		Ok(self.processes()?.ActiveProcesses)
+	}
+
+	/// The job's processes, counted.
+	fn processes(&self) -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
 		let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
 		// SAFETY: `info` is writable for its size.
 		check(unsafe {
@@ -389,7 +394,7 @@ impl Job {
 				ptr::null_mut(),
 			)
 		})?;
-		Ok(info.ActiveProcesses)
+		Ok(info)
 	}
 
 	/// Pids of the processes currently in the job.
@@ -471,7 +476,10 @@ impl Pty {
 	fn attach(&self) -> io::Result<MappedMutexGuard<'_, Console>> {
 		let mut open = self.open.lock();
 		if open.is_none() {
-			*open = Some(Console::new()?);
+			*open = Some(match Spares::take() {
+				Some(console) => console,
+				None => Console::new()?,
+			});
 		}
 		Ok(MutexGuard::map(open, |c| c.as_mut().expect("opened above")))
 	}
@@ -481,7 +489,10 @@ impl Pty {
 	/// when the console is closed: nothing runs on it.
 	fn interrupt(&self) -> io::Result<()> {
 		match &*self.open.lock() {
-			Some(console) => (&console.input).write_all(&[0x03]),
+			Some(console) => {
+				console.interrupted.store(true, Ordering::Release);
+				(&console.input).write_all(&[0x03])
+			},
 			None => Err(io::ErrorKind::BrokenPipe.into()),
 		}
 	}
@@ -498,8 +509,14 @@ impl Pty {
 	/// either counts here or finds the console closed and opens a new one.
 	fn close_if_idle(&self, job: &Job) {
 		let mut open = self.open.lock();
-		if job.active().is_ok_and(|n| n == 0) {
-			open.take();
+		if let Ok(processes) = job.processes()
+			&& processes.ActiveProcesses == 0
+			&& let Some(mut console) = open.take()
+		{
+			// What a program started in its turn is not known: it may have
+			// been `chcp`.
+			console.code_page_stale |= processes.TotalProcesses as usize > job.roots.lock().len();
+			Spares::keep(console);
 		}
 	}
 }
@@ -511,6 +528,65 @@ struct Console {
 	/// The console's input: an ETX here raises `CTRL_C_EVENT` in every
 	/// attached process that does not ignore it.
 	input: io::PipeWriter,
+	/// A Ctrl-C was sent: it may still be on its way to whatever runs next.
+	interrupted:     AtomicBool,
+	/// What ran may have changed the code page ([`changes_code_page`]).
+	code_page_stale: bool,
+}
+
+/// Consoles kept open for the externals to come ([`reuse_consoles`]), so
+/// that only the first waits for a console host to start (some 10 ms).
+struct Spares {
+	/// Whether consoles are kept at all.
+	on:   bool,
+	idle: Vec<Console>,
+}
+
+static SPARES: Mutex<Spares> = Mutex::new(Spares { on: false, idle: Vec::new() });
+
+impl Spares {
+	/// Most consoles kept: few jobs run side by side.
+	const MOST: usize = 4;
+
+	fn take() -> Option<Console> {
+		let console = SPARES.lock().idle.pop()?;
+		if console.code_page_stale {
+			give_code_page(console.hpc);
+		}
+		Some(console)
+	}
+
+	/// Keeps `console`, on which nothing runs any more, or closes it.
+	fn keep(console: Console) {
+		let mut spares = SPARES.lock();
+		if spares.on && spares.idle.len() < Self::MOST && !console.interrupted.load(Ordering::Acquire)
+		{
+			spares.idle.push(console);
+			return;
+		}
+		drop(spares);
+		drop(console);
+	}
+}
+
+/// Has the pseudoconsole of a finished job serve the next one, for a process
+/// that runs one shell and ends with it (a long-lived host would keep idle
+/// console hosts).
+///
+/// This process then leaves its working directory for the system's before it
+/// opens a console: the console host starts in it, outlives this process by
+/// some milliseconds, and meanwhile the directory could not be removed. The
+/// shell keeps a working directory of its own.
+pub fn reuse_consoles() {
+	SPARES.lock().on = true;
+}
+
+/// Whether the program at `app` may leave its console with another code page:
+/// the command interpreters, whose scripts run `chcp`, and `chcp` itself.
+fn changes_code_page(app: &[u16]) -> bool {
+	let path = String::from_utf16_lossy(app).to_ascii_lowercase();
+	let name = path.trim_end_matches('\0').rsplit(['\\', '/']).next();
+	matches!(name, Some("cmd.exe" | "powershell.exe" | "pwsh.exe" | "chcp.com" | "mode.com"))
 }
 
 impl Console {
@@ -518,6 +594,12 @@ impl Console {
 	const SIZE: COORD = COORD { X: 120, Y: 30 };
 
 	fn new() -> io::Result<Self> {
+		if SPARES.lock().on
+			&& let Ok(dir) = system_dir()
+		{
+			use std::os::windows::ffi::OsStringExt as _;
+			let _ = std::env::set_current_dir(std::ffi::OsString::from_wide(&dir));
+		}
 		let (reader, input) = io::pipe()?;
 		let sink = fs::File::options().write(true).open("NUL")?;
 		let mut hpc: HPCON = 0;
@@ -533,7 +615,12 @@ impl Console {
 			return Err(io::Error::from_raw_os_error(hr));
 		}
 		give_code_page(hpc);
-		Ok(Self { hpc, input })
+		Ok(Self {
+			hpc,
+			input,
+			interrupted: AtomicBool::new(false),
+			code_page_stale: false,
+		})
 	}
 }
 
@@ -786,6 +873,24 @@ fn msys_argv(path: &BStr, mut argv: Vec<BString>, env: &EnvView) -> Vec<BString>
 	argv
 }
 
+/// The git that `git`, a Git for Windows launcher (`cmd\git.exe`,
+/// `bin\git.exe`), starts: the launcher only sets variables git itself sets
+/// when they are missing, and costs a process on every call.
+fn behind_launcher(git: &str) -> Option<String> {
+	let path = git.replace('\\', "/");
+	let (dir, name) = path.rsplit_once('/')?;
+	let (root, folder) = dir.rsplit_once('/')?;
+	if !name.eq_ignore_ascii_case("git.exe")
+		|| !["cmd", "bin"].iter().any(|f| folder.eq_ignore_ascii_case(f))
+	{
+		return None;
+	}
+	["mingw64", "ucrt64", "clangarm64"]
+		.iter()
+		.map(|system| format!("{root}/{system}/bin/git.exe"))
+		.find(|git| std::path::Path::new(git).is_file())
+}
+
 /// Application name and mutable command line (both NUL-terminated).
 fn command(path: &BStr, argv: &[BString]) -> io::Result<(Vec<u16>, Vec<u16>)> {
 	let mut line = if cmdline::is_batch(path) {
@@ -801,6 +906,8 @@ fn command(path: &BStr, argv: &[BString]) -> io::Result<(Vec<u16>, Vec<u16>)> {
 	line.push(0);
 	let app = if cmdline::is_batch(path) {
 		system_cmd()?
+	} else if let Some(git) = path.to_str().ok().and_then(behind_launcher) {
+		wide(git.as_str().into())?
 	} else {
 		wide(path)?
 	};
@@ -1153,7 +1260,11 @@ fn create(
 	// Held until the process is in the job: no hang-up or idle close takes
 	// the console from under it.
 	let attached = match &job.con {
-		JobConsole::Private(pty) => Some(pty.attach()?),
+		JobConsole::Private(pty) => {
+			let mut console = pty.attach()?;
+			console.code_page_stale |= changes_code_page(app);
+			Some(console)
+		},
 		JobConsole::Shared | JobConsole::Own => None,
 	};
 	let mut attrs = Attributes::new(&list, attached.as_ref().map(|c| c.hpc))?;
@@ -1266,6 +1377,10 @@ fn wait_loop(inner: &Inner, tracker: &Tracker) {
 			tracker.exited(status);
 			if let Some(due) = due {
 				thread::sleep(due.saturating_duration_since(Instant::now()));
+			// Before the shell hears of the exit: its next external finds it.
+			if let JobConsole::Private(pty) = &inner.job.con {
+				pty.close_if_idle(&inner.job);
+			}
 				if inner.job.active().unwrap_or(0) > 0 {
 					let _ = inner.job.terminate();
 				}

@@ -271,6 +271,20 @@ impl FdRef {
 		}
 	}
 
+	/// [`Self::poll_read`] that takes nothing past the first `delim`
+	/// ([`File::poll_read_until`]).
+	pub fn poll_read_until(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+		delim: Option<u8>,
+	) -> Poll<io::Result<usize>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_read_until(cx, buf, delim),
+			None => Poll::Ready(Ok(0)),
+		}
+	}
+
 	/// Write a prefix of `buf`; closed and lost fds fail with "Bad file
 	/// descriptor".
 	pub fn poll_write(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {

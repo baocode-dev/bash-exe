@@ -18,6 +18,7 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
+use bstr::ByteSlice as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -134,6 +135,27 @@ fn unsupported<T>() -> Poll<io::Result<T>> {
 }
 
 impl File for PipeReader {
+	fn poll_read_until(
+		&mut self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+		delim: Option<u8>,
+	) -> Poll<io::Result<usize>> {
+		let end = delim.and_then(|delim| {
+			let s = self.0.lock();
+			let (front, back) = s.buf.as_slices();
+			// No further than `buf` reaches: a long line costs no rescans.
+			let front = &front[..front.len().min(buf.len())];
+			let back = &back[..back.len().min(buf.len() - front.len())];
+			front
+				.find_byte(delim)
+				.or_else(|| back.find_byte(delim).map(|at| front.len() + at))
+				.map(|at| at + 1)
+		});
+		let take = end.unwrap_or(buf.len());
+		self.poll_read(cx, &mut buf[..take])
+	}
+
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 		let mut s = self.0.lock();
 		if s.buf.is_empty() {
@@ -417,6 +439,15 @@ impl MemFile {
 }
 
 impl File for MemFile {
+	fn poll_read_until(
+		&mut self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+		delim: Option<u8>,
+	) -> Poll<io::Result<usize>> {
+		self.file().poll_read_until(cx, buf, delim)
+	}
+
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 		self.file().poll_read(cx, buf)
 	}
